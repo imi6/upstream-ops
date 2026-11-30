@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -363,7 +364,21 @@ func (c *Client) GetCosts(ctx context.Context, ch *connector.Channel, session *c
 	now := time.Now()
 	start := connector.CostDayStart(now).Unix()
 	end := now.Unix()
-	logBody, err := c.getJSON(ctx, site+"/api/log/self/stat?type=0&token_name=&model_name=&start_timestamp="+strconv.FormatInt(start, 10)+"&end_timestamp="+strconv.FormatInt(end, 10)+"&group=", session)
+	statURL := site + "/api/log/self/stat?type=0&token_name=&model_name=&start_timestamp=" + strconv.FormatInt(start, 10) + "&end_timestamp=" + strconv.FormatInt(end, 10) + "&group="
+	logBody, err := c.getJSON(ctx, statURL, session)
+	if err != nil && ctx.Err() == nil && isTimeoutError(err) {
+		// 统计接口偶发超时后短暂等待并重试一次；该请求是只读的。
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-timer.C:
+			if err = ctx.Err(); err == nil {
+				logBody, err = c.getJSON(ctx, statURL, session)
+			}
+		}
+		timer.Stop()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("newapi self stat: %w", err)
 	}
@@ -1033,6 +1048,11 @@ func (c *Client) getJSON(ctx context.Context, url string, session *connector.Aut
 		return nil, errors.New(wrapped.Message)
 	}
 	return wrapped.Data, nil
+}
+
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (c *Client) postJSON(ctx context.Context, url string, session *connector.AuthSession, body any) ([]byte, error) {
