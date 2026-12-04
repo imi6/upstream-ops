@@ -23,7 +23,30 @@ func reusableAPIKeyFingerprint(row storage.ChannelAPIKeySnapshot, channelType st
 	return hint == "" || hint == row.KeyHintHash
 }
 
-// SyncAPIKeySnapshots 是密钥快照唯一的回源入口，供后台任务和显式强制刷新调用。
+func reusableAPIKeySnapshot(row storage.ChannelAPIKeySnapshot, channelType storage.ChannelType, hash string, hint apiKeyMatchHint, hasExplicitMask bool) bool {
+	if !hasExplicitMask {
+		return reusableAPIKeyFingerprint(row, channelType, hash)
+	}
+	if hash == "" {
+		return false
+	}
+	if reusableAPIKeyFingerprint(row, channelType, hash) {
+		return true
+	}
+	// 兼容先前使用明文或空值作为提示的快照，要求已有前后缀与当前掩码均一致。
+	return (row.KeyHintHash == "" || row.KeyHintHash == row.Fingerprint) &&
+		sameAPIKeyMatchHint(row, hint) && reusableAPIKeyFingerprint(row, channelType, "")
+}
+
+func (s *APIKeyGroupSet) rememberSnapshotAPIKey(old storage.ChannelAPIKeySnapshot, binding apiKeyGroupBinding) {
+	decoded, _ := hex.DecodeString(old.Fingerprint)
+	var digest [32]byte
+	copy(digest[:], decoded)
+	s.rememberAPIKey(digest, binding)
+	s.keyHints[binding.APIKeyID] = reuseAPIKeyMatchHint(old, s.keyHints[binding.APIKeyID])
+}
+
+// SyncAPIKeySnapshots 供后台任务和显式强制刷新统一采集密钥列表。
 // 后台同步复用未变更密钥的持久化摘要，避免每轮都向上游读取完整 Key。
 func (s *Service) SyncAPIKeySnapshots(ctx context.Context, channelID uint, force bool) error {
 	if s.APIKeySnapshots == nil {
@@ -55,7 +78,14 @@ func (s *Service) SyncAPIKeySnapshots(ctx context.Context, channelID uint, force
 
 	// 同步始终重新获取密钥列表，避免分页缓存掩盖删除、迁组及新建密钥。
 	s.apiKeyGroupSetCache.Delete(channelID)
-	set, err := s.listAPIKeyGroupSet(ctx, channelID)
+	current, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
+	if err != nil {
+		return fail(err)
+	}
+	if storage.APIKeySnapshotSource(current) != storage.APIKeySnapshotSource(source) {
+		return fail(errors.New("渠道账号已变更，请重试密钥同步"))
+	}
+	set, err := s.fetchAPIKeyGroupSet(ctx, current, resolved, conn, session)
 	if err != nil {
 		return fail(err)
 	}
@@ -63,49 +93,56 @@ func (s *Service) SyncAPIKeySnapshots(ctx context.Context, channelID uint, force
 	if set.keyListInvalid {
 		return fail(errors.New("密钥同步失败：上游返回无效或重复密钥 ID"))
 	}
-	pending := make([]int, 0, len(set.maskedKeys))
-	for i := range set.maskedKeys {
-		candidate := &set.maskedKeys[i]
-		old, exists := byID[candidate.binding.APIKeyID]
-		if !force && exists && reusableAPIKeyFingerprint(old, set.channelType, set.keyHintHashes[candidate.binding.APIKeyID]) {
-			decoded, _ := hex.DecodeString(old.Fingerprint)
-			var digest [32]byte
-			copy(digest[:], decoded)
-			set.rememberAPIKey(digest, candidate.binding)
-			set.keyHints[candidate.binding.APIKeyID] = reuseAPIKeyMatchHint(old, set.keyHints[candidate.binding.APIKeyID])
+	// 仅在后台同步中复用渠道已配置的上游账户密码。
+	var passwordRevealer connector.PasswordAPIKeyRevealer
+	if !force && set.channelType == storage.ChannelTypeSub2API && resolved.Password != "" {
+		passwordRevealer, _ = conn.(connector.PasswordAPIKeyRevealer)
+	}
+	passwordVerificationBlocked := false
+	for _, candidate := range set.maskedKeys {
+		id := candidate.binding.APIKeyID
+		old, exists := byID[id]
+		reusable := exists && reusableAPIKeySnapshot(old, set.channelType, set.keyHintHashes[id], set.keyHints[id], candidate.hasExplicitMask || candidate.passwordRevealAvailable)
+		useExisting := !force
+		if candidate.passwordRevealAvailable {
+			useExisting = passwordRevealer == nil || !old.FingerprintStale
+		}
+		if reusable && useExisting {
+			set.rememberSnapshotAPIKey(old, candidate.binding)
+			if candidate.passwordRevealAvailable && old.FingerprintStale {
+				set.unavailableAPIKey(id)
+			}
 			continue
 		}
-		pending = append(pending, i)
-	}
-	if len(pending) > 0 {
-		_, resolved, conn, session, prepareErr := s.prepareConnectorCall(ctx, channelID)
-		for _, i := range pending {
-			candidate := &set.maskedKeys[i]
-			full := ""
-			if prepareErr == nil && ctx.Err() == nil {
-				value, revealErr := conn.RevealAPIKey(ctx, resolved, session, candidate.binding.APIKeyID)
-				if revealErr == nil {
-					full = normalizeFingerprintAPIKey(set.channelType, value)
-					if full != "" && !maskedAPIKey(full) {
-						set.keyHints[candidate.binding.APIKeyID] = newAPIKeyMatchHint(value)
-					}
+
+		var value string
+		if ctx.Err() == nil {
+			switch {
+			case !candidate.passwordRevealAvailable:
+				if key, revealErr := conn.RevealAPIKey(ctx, resolved, session, id); revealErr == nil {
+					value = key
+				}
+			case passwordRevealer != nil:
+				key, revealErr := passwordRevealer.RevealAPIKeyWithPassword(ctx, resolved, session, id, resolved.Password)
+				if errors.Is(revealErr, connector.ErrAPIKeyPasswordVerificationBlocked) {
+					passwordRevealer = nil
+					passwordVerificationBlocked = true
+				}
+				if revealErr == nil && key != nil && key.ID == id {
+					value = key.Key
 				}
 			}
-			if full != "" && !maskedAPIKey(full) {
-				fingerprint := sha256.Sum256([]byte(full))
-				set.rememberAPIKey(fingerprint, candidate.binding)
-				continue
-			}
-			set.unavailableAPIKey(candidate.binding.APIKeyID)
-			// 强刷失败但密钥提示未变时保留旧摘要，并明确标记过期，避免丢掉可用快照。
-			old, exists := byID[candidate.binding.APIKeyID]
-			if exists && reusableAPIKeyFingerprint(old, set.channelType, set.keyHintHashes[candidate.binding.APIKeyID]) {
-				decoded, _ := hex.DecodeString(old.Fingerprint)
-				var fingerprint [32]byte
-				copy(fingerprint[:], decoded)
-				set.rememberAPIKey(fingerprint, candidate.binding)
-				set.keyHints[candidate.binding.APIKeyID] = reuseAPIKeyMatchHint(old, set.keyHints[candidate.binding.APIKeyID])
-			}
+		}
+		full := normalizeFingerprintAPIKey(set.channelType, value)
+		if full != "" && !maskedAPIKey(full) {
+			set.keyHints[id] = newAPIKeyMatchHint(value)
+			set.rememberAPIKey(sha256.Sum256([]byte(full)), candidate.binding)
+			continue
+		}
+		set.unavailableAPIKey(id)
+		// 读取失败但可比的密钥提示未变时，保留旧摘要并标记过期。
+		if reusable {
+			set.rememberSnapshotAPIKey(old, candidate.binding)
 		}
 	}
 	byKeyID := make(map[int64]string, len(set.keyFingerprints))
@@ -135,6 +172,9 @@ func (s *Service) SyncAPIKeySnapshots(ctx context.Context, channelID uint, force
 	summary := ""
 	if !complete {
 		summary = "部分密钥指纹暂不可用；可用旧指纹已保留"
+		if passwordVerificationBlocked {
+			summary += "。上游拒绝或限制密码验证，本轮已暂停后续密码验证"
+		}
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -145,9 +185,9 @@ func (s *Service) SyncAPIKeySnapshots(ctx context.Context, channelID uint, force
 }
 
 // persistAPIKeyMutation 复用管理操作已获得的结果，只更新本地快照，不追加上游请求。
-func (s *Service) persistAPIKeyMutation(ctx context.Context, source *storage.Channel, key *connector.APIKey, deletedID int64) {
+func (s *Service) persistAPIKeyMutation(ctx context.Context, source *storage.Channel, key *connector.APIKey, deletedID int64) error {
 	if s.APIKeySnapshots == nil {
-		return
+		return errors.New("密钥快照存储不可用")
 	}
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
@@ -174,16 +214,22 @@ func (s *Service) persistAPIKeyMutation(ctx context.Context, source *storage.Cha
 			row.GroupName = group
 		}
 		value := normalizeFingerprintAPIKey(source.Type, key.Key)
-		if value != "" {
-			hint := apiKeyHintHash(source.Type, key.Key)
-			matchHint := newAPIKeyMatchHint(key.Key)
-			if reusableAPIKeyFingerprint(*row, source.Type, hint) {
-				matchHint = reuseAPIKeyMatchHint(*row, matchHint)
-			}
-			if !maskedAPIKey(value) {
-				row.Fingerprint = hint
+		hasExplicitMask := strings.TrimSpace(key.KeyMasked) != ""
+		if value != "" || hasExplicitMask {
+			hint, matchHint := apiKeySnapshotHint(source.Type, *key)
+			if value != "" && !maskedAPIKey(value) {
+				fingerprint := apiKeyHintHash(source.Type, key.Key)
+				matchHint = newAPIKeyMatchHint(key.Key)
+				// 详情没有掩码时，保留先前已确认与该密钥相符的提示哈希。
+				if source.Type == storage.ChannelTypeSub2API && !hasExplicitMask && row.KeyHintHash != "" &&
+					(row.Fingerprint == fingerprint || sameAPIKeyMatchHint(*row, matchHint)) {
+					hint = row.KeyHintHash
+				}
+				row.Fingerprint = fingerprint
 				row.FingerprintStale = false
-			} else if !reusableAPIKeyFingerprint(*row, source.Type, hint) {
+			} else if reusableAPIKeySnapshot(*row, source.Type, hint, matchHint, hasExplicitMask) {
+				matchHint = reuseAPIKeyMatchHint(*row, matchHint)
+			} else {
 				row.Fingerprint = ""
 				row.FingerprintStale = true
 			}
@@ -199,5 +245,7 @@ func (s *Service) persistAPIKeyMutation(ctx context.Context, source *storage.Cha
 	}
 	if err := s.APIKeySnapshots.SaveMutation(writeCtx, source, row, deletedID); err != nil {
 		_ = s.APIKeySnapshots.MarkFailed(writeCtx, source, time.Now())
+		return err
 	}
+	return nil
 }

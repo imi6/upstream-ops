@@ -48,6 +48,7 @@ type channelService interface {
 	UpdateAPIKey(ctx context.Context, channelID uint, keyID int64, req connector.APIKeyUpdateRequest) (*connector.APIKey, error)
 	DeleteAPIKey(ctx context.Context, channelID uint, keyID int64) error
 	RevealAPIKey(ctx context.Context, channelID uint, keyID int64) (string, error)
+	RevealAPIKeyWithPassword(ctx context.Context, channelID uint, keyID int64, password string) (string, error)
 }
 
 // Deps 把所有 handler 需要的依赖打包传入。

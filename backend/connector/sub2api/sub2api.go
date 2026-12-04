@@ -828,10 +828,19 @@ func (c *Client) RevealAPIKey(ctx context.Context, ch *connector.Channel, sessio
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return "", fmt.Errorf("sub2api reveal api key data: %w", err)
 	}
-	if strings.TrimSpace(raw.Key) == "" {
-		return "", errors.New("sub2api 未返回完整密钥")
+	if key := raw.plaintext(); key != "" {
+		return key, nil
 	}
-	return raw.Key, nil
+	if raw.passwordRevealAvailable() {
+		return "", errors.New("该 Sub2API 密钥需要输入上游账户密码才能查看")
+	}
+	if raw.HasSealedSecret != nil && *raw.HasSealedSecret {
+		return "", errors.New("请在 Sub2API 站点完成二次验证后查看密钥")
+	}
+	if raw.masked() != "" {
+		return "", errors.New("Sub2API 仅提供该密钥的脱敏信息")
+	}
+	return "", errors.New("Sub2API 未返回完整密钥")
 }
 
 func (c *Client) getJSON(ctx context.Context, url string, session *connector.AuthSession) ([]byte, error) {
@@ -1236,12 +1245,17 @@ type sub2APIKey struct {
 	Usage5h     float64    `json:"usage_5h"`
 	Usage1d     float64    `json:"usage_1d"`
 	Usage7d     float64    `json:"usage_7d"`
+
+	KeyMasked       string `json:"key_masked"`
+	KeyPrefix       string `json:"key_prefix"`
+	HasSealedSecret *bool  `json:"has_sealed_secret"`
+	SealAuthFactor  string `json:"seal_auth_factor"`
 }
 
 func (k sub2APIKey) toConnector() connector.APIKey {
 	out := connector.APIKey{
 		ID:          k.ID,
-		Key:         k.Key,
+		Key:         k.plaintext(),
 		Name:        k.Name,
 		Status:      normalizeSub2APIKeyStatus(k.Status),
 		GroupID:     k.GroupID,
@@ -1259,6 +1273,9 @@ func (k sub2APIKey) toConnector() connector.APIKey {
 		Usage5h:     k.Usage5h,
 		Usage1d:     k.Usage1d,
 		Usage7d:     k.Usage7d,
+
+		KeyMasked:               k.masked(),
+		PasswordRevealAvailable: k.passwordRevealAvailable(),
 	}
 	if k.Group != nil {
 		id := k.Group.ID
@@ -1270,6 +1287,35 @@ func (k sub2APIKey) toConnector() connector.APIKey {
 		out.GroupRatio = k.Group.RateMultiplier
 	}
 	return out
+}
+
+func (k sub2APIKey) plaintext() string {
+	value := strings.TrimSpace(k.Key)
+	if value == "" || sub2MaskedAPIKey(value) || value == strings.TrimSpace(k.KeyMasked) || value == strings.TrimSpace(k.KeyPrefix) {
+		return ""
+	}
+	return k.Key
+}
+
+func (k sub2APIKey) masked() string {
+	if value := strings.TrimSpace(k.KeyMasked); value != "" {
+		return value
+	}
+	if prefix := strings.TrimSpace(k.KeyPrefix); prefix != "" {
+		return prefix + "****"
+	}
+	if value := strings.TrimSpace(k.Key); sub2MaskedAPIKey(value) {
+		return value
+	}
+	return ""
+}
+
+func (k sub2APIKey) passwordRevealAvailable() bool {
+	return k.HasSealedSecret != nil && *k.HasSealedSecret && k.SealAuthFactor == "password"
+}
+
+func sub2MaskedAPIKey(value string) bool {
+	return strings.ContainsAny(value, "*…•●") || strings.Contains(value, "...")
 }
 
 func buildSub2CreateAPIKey(req connector.APIKeyCreateRequest) map[string]any {

@@ -1228,7 +1228,7 @@ func (s *Service) CreateAPIKey(ctx context.Context, channelID uint, req connecto
 		if copy.GroupID == nil {
 			copy.GroupID = req.GroupID
 		}
-		s.persistAPIKeyMutation(ctx, c, &copy, 0)
+		_ = s.persistAPIKeyMutation(ctx, c, &copy, 0)
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	return key, nil
@@ -1261,7 +1261,7 @@ func (s *Service) UpdateAPIKey(ctx context.Context, channelID uint, keyID int64,
 	if req.GroupID != nil {
 		copy.GroupID = req.GroupID
 	}
-	s.persistAPIKeyMutation(ctx, c, &copy, 0)
+	_ = s.persistAPIKeyMutation(ctx, c, &copy, 0)
 	_ = s.Channels.SetLastError(c.ID, "")
 	return key, nil
 }
@@ -1280,7 +1280,7 @@ func (s *Service) DeleteAPIKey(ctx context.Context, channelID uint, keyID int64)
 		return err
 	}
 	s.apiKeyGroupSetCache.Delete(channelID)
-	s.persistAPIKeyMutation(ctx, c, nil, keyID)
+	_ = s.persistAPIKeyMutation(ctx, c, nil, keyID)
 	_ = s.Channels.SetLastError(c.ID, "")
 	return nil
 }
@@ -1296,6 +1296,36 @@ func (s *Service) RevealAPIKey(ctx context.Context, channelID uint, keyID int64)
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
 	return key, nil
+}
+
+func (s *Service) RevealAPIKeyWithPassword(ctx context.Context, channelID uint, keyID int64, password string) (string, error) {
+	if password == "" {
+		return "", errors.New("请输入上游验证密码")
+	}
+	unlock, err := s.lockAPIKeyGroups(ctx, channelID)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	channel, resolved, conn, session, err := s.prepareConnectorCall(ctx, channelID)
+	if err != nil {
+		return "", err
+	}
+	revealer, ok := conn.(connector.PasswordAPIKeyRevealer)
+	if !ok {
+		return "", errors.New("该渠道不支持使用密码查看密钥")
+	}
+	key, err := revealer.RevealAPIKeyWithPassword(ctx, resolved, session, keyID, password)
+	if err != nil {
+		return "", err
+	}
+	if key == nil || key.ID != keyID || strings.TrimSpace(key.Key) == "" || maskedAPIKey(key.Key) {
+		return "", errors.New("上游未返回完整密钥")
+	}
+	if err := s.persistAPIKeyMutation(ctx, channel, key, 0); err != nil {
+		return "", errors.New("密钥验证成功，但保存匹配指纹失败，请重试")
+	}
+	return key.Key, nil
 }
 
 func (s *Service) prepareConnectorCall(ctx context.Context, channelID uint) (*storage.Channel, *connector.Channel, connector.Connector, *connector.AuthSession, error) {
@@ -1419,7 +1449,10 @@ func (s *Service) listAPIKeyGroupSet(ctx context.Context, channelID uint) (*APIK
 	if err != nil {
 		return nil, err
 	}
+	return s.fetchAPIKeyGroupSet(ctx, c, resolved, conn, session)
+}
 
+func (s *Service) fetchAPIKeyGroupSet(ctx context.Context, c *storage.Channel, resolved *connector.Channel, conn connector.Connector, session *connector.AuthSession) (*APIKeyGroupSet, error) {
 	set := &APIKeyGroupSet{
 		IDs:             make(map[int64]struct{}),
 		Names:           make(map[string]struct{}),
@@ -1472,7 +1505,7 @@ func (s *Service) listAPIKeyGroupSet(ctx context.Context, channelID uint) (*APIK
 		}
 	}
 	_ = s.Channels.SetLastError(c.ID, "")
-	s.storeAPIKeyGroupSetCache(channelID, set)
+	s.storeAPIKeyGroupSetCache(c.ID, set)
 	return set, nil
 }
 

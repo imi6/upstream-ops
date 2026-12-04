@@ -494,6 +494,8 @@ export type ChannelAPIKeyStatus = "active" | "disabled" | "expired" | "quota_exh
 export interface ChannelAPIKey {
   id: number
   key: string
+  key_masked?: string
+  password_reveal_available?: boolean
   name: string
   status: ChannelAPIKeyStatus | string
   group?: string

@@ -311,6 +311,9 @@ type APIKey struct {
 	Usage5h            float64    `json:"usage_5h"`
 	Usage1d            float64    `json:"usage_1d"`
 	Usage7d            float64    `json:"usage_7d"`
+
+	KeyMasked               string `json:"key_masked,omitempty"`
+	PasswordRevealAvailable bool   `json:"password_reveal_available,omitempty"`
 }
 
 type APIKeyCreateRequest struct {
@@ -388,6 +391,14 @@ type Connector interface {
 	UpdateAPIKey(ctx context.Context, channel *Channel, session *AuthSession, id int64, req APIKeyUpdateRequest) (*APIKey, error)
 	DeleteAPIKey(ctx context.Context, channel *Channel, session *AuthSession, id int64) error
 	RevealAPIKey(ctx context.Context, channel *Channel, session *AuthSession, id int64) (string, error)
+}
+
+// ErrAPIKeyPasswordVerificationBlocked 表示本轮应暂停该账号的密码验证请求。
+var ErrAPIKeyPasswordVerificationBlocked = errors.New("上游暂停密码验证")
+
+// PasswordAPIKeyRevealer 支持通过上游密码验证查看密钥的连接器。
+type PasswordAPIKeyRevealer interface {
+	RevealAPIKeyWithPassword(ctx context.Context, channel *Channel, session *AuthSession, id int64, password string) (*APIKey, error)
 }
 
 // SessionRefresher 是支持 refresh_token 续期的 connector 可选能力。

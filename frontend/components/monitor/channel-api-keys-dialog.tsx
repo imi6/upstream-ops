@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react"
 import { ArrowRightLeft, Copy, Loader2, Pencil, Plus, RefreshCw, Search, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import {
@@ -66,6 +66,8 @@ interface ChannelAPIKeysDialogProps {
 }
 
 type Mode = "list" | "create" | "edit" | "migrate"
+
+type RevealAction = "show" | "copy"
 
 interface KeyForm {
   name: string
@@ -268,8 +270,12 @@ export function ChannelAPIKeysDialog({
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
-  const [revealingID, setRevealingID] = useState<number | null>(null)
+  const [revealingIDs, setRevealingIDs] = useState<Set<number>>(() => new Set())
   const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({})
+  const [passwordReveal, setPasswordReveal] = useState<{ key: ChannelAPIKey; action: RevealAction } | null>(null)
+  const [passwordRevealError, setPasswordRevealError] = useState<string | null>(null)
+  const revealSignal = useRef<AbortSignal | null>(null)
+  const passwordInputId = useId()
   const [selectedKey, setSelectedKey] = useState<ChannelAPIKey | null>(null)
 
   const items = data?.items ?? []
@@ -294,6 +300,22 @@ export function ChannelAPIKeysDialog({
     : null
   const visibleGroupsError = targetValidationError || (mode === "create" || mode === "edit" ? groupsError : null)
 
+  useLayoutEffect(() => {
+    setData(null)
+    setRevealingIDs(new Set())
+    setRevealedKeys({})
+    setPasswordReveal(null)
+    setPasswordRevealError(null)
+    if (!open) return
+
+    const controller = new AbortController()
+    revealSignal.current = controller.signal
+    return () => {
+      controller.abort()
+      revealSignal.current = null
+    }
+  }, [open, channel?.id, channel?.type, actionType, targetGroupID, targetGroupName])
+
   useEffect(() => {
     if (!open) return
     setMode(actionType ?? "list")
@@ -314,8 +336,6 @@ export function ChannelAPIKeysDialog({
     setGroups([])
     setGroupsError(null)
     setGroupsLoading(channel != null)
-    setRevealingID(null)
-    setRevealedKeys({})
     setSelectedKey(null)
   }, [open, channel?.id, channel?.type, actionType, targetGroupID, targetGroupName])
 
@@ -465,6 +485,7 @@ export function ChannelAPIKeysDialog({
     }
     setSubmitting(true)
     setError(null)
+    const signal = revealSignal.current
     try {
       const payload = buildPayload()
       if (mode === "create") {
@@ -472,7 +493,7 @@ export function ChannelAPIKeysDialog({
           method: "POST",
           body: JSON.stringify(payload),
         })
-        if (created?.key) {
+        if (created?.key && signal && !signal.aborted) {
           if (created.id) {
             setRevealedKeys((prev) => ({ ...prev, [created.id]: created.key }))
           }
@@ -537,39 +558,71 @@ export function ChannelAPIKeysDialog({
     }
   }
 
-  async function revealKey(key: ChannelAPIKey) {
-    if (!channel) throw new Error("渠道不存在")
-    const cached = revealedKeys[key.id]
-    if (cached) return cached
-    setRevealingID(key.id)
+  async function requestKey(channelID: number, keyID: number, signal: AbortSignal, password?: string) {
+    setRevealingIDs((current) => new Set(current).add(keyID))
     try {
-      const res = await apiFetch<ChannelAPIKeyReveal>(`/channels/${channel.id}/api-keys/${key.id}/reveal`, {
+      const res = await apiFetch<ChannelAPIKeyReveal>(`/channels/${channelID}/api-keys/${keyID}/reveal`, {
         method: "POST",
+        body: password === undefined ? undefined : JSON.stringify({ password }),
+        signal,
       })
+      if (signal.aborted) return
       if (!res?.key) throw new Error("上游未返回完整密钥")
-      setRevealedKeys((prev) => ({ ...prev, [key.id]: res.key }))
+      setRevealedKeys((prev) => ({ ...prev, [keyID]: res.key }))
       return res.key
     } finally {
-      setRevealingID((current) => (current === key.id ? null : current))
+      if (!signal.aborted) {
+        setRevealingIDs((current) => {
+          const next = new Set(current)
+          next.delete(keyID)
+          return next
+        })
+      }
     }
   }
 
-  async function revealAndShow(key: ChannelAPIKey) {
+  async function handleReveal(key: ChannelAPIKey, action: RevealAction) {
+    const signal = revealSignal.current
+    if (!channel || !signal || revealingIDs.has(key.id)) return
+    const cached = revealedKeys[key.id]
+    if (!cached && key.password_reveal_available) {
+      setPasswordRevealError(null)
+      setPasswordReveal({ key, action })
+      return
+    }
+
     try {
-      await revealKey(key)
+      const fullKey = cached || (await requestKey(channel.id, key.id, signal))
+      if (fullKey && !signal.aborted && action === "copy") await copyText(fullKey)
     } catch (e) {
-      const err = e as Error
-      toast.error(err.message || "获取完整密钥失败")
+      if (!signal.aborted) toast.error((e as Error).message || "获取完整密钥失败")
     }
   }
 
-  async function revealAndCopy(key: ChannelAPIKey) {
+  async function submitRevealPassword(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const signal = revealSignal.current
+    if (!channel || !signal || !passwordReveal || revealingIDs.has(passwordReveal.key.id)) return
+    const password = new FormData(e.currentTarget).get("password")
+    e.currentTarget.reset()
+    if (typeof password !== "string" || password === "") return
+
+    setPasswordRevealError(null)
+    let fullKey: string | undefined
     try {
-      const fullKey = await revealKey(key)
+      fullKey = await requestKey(channel.id, passwordReveal.key.id, signal, password)
+    } catch (e) {
+      if (!signal.aborted) setPasswordRevealError((e as Error).message || "验证失败，请重新输入密码。")
+      return
+    }
+    if (!fullKey || signal.aborted) return
+    setPasswordReveal(null)
+    if (passwordReveal.action !== "copy") return
+
+    try {
       await copyText(fullKey)
     } catch (e) {
-      const err = e as Error
-      toast.error(err.message || "获取完整密钥失败")
+      if (!signal.aborted) toast.error((e as Error).message || "复制密钥失败")
     }
   }
 
@@ -594,6 +647,7 @@ export function ChannelAPIKeysDialog({
   }
 
   const isMigrate = mode === "migrate"
+  const verifyingPassword = passwordReveal != null && revealingIDs.has(passwordReveal.key.id)
   const targetLocked = mode === "create" && actionType === "create" && targetGroup != null
   const dialogTitle = isMigrate ? "迁移 API Key" : "API 密钥管理"
   const description = channel
@@ -630,7 +684,34 @@ export function ChannelAPIKeysDialog({
             </div>
           ) : null}
 
-          {mode === "list" || mode === "migrate" ? (
+          {passwordReveal ? (
+            <form onSubmit={submitRevealPassword} autoComplete="off" className="space-y-4">
+              <p className="text-sm text-muted-foreground">
+                上游要求验证账户密码后才能{passwordReveal.action === "copy" ? "复制" : "显示"}「{passwordReveal.key.name || passwordReveal.key.id}」。
+              </p>
+              <div className="space-y-2">
+                <Label htmlFor={passwordInputId}>上游账户密码</Label>
+                <Input
+                  id={passwordInputId}
+                  name="password"
+                  type="password"
+                  autoComplete="off"
+                  autoFocus
+                  required
+                  disabled={verifyingPassword}
+                />
+              </div>
+              {passwordRevealError ? <p className="text-sm text-destructive" role="alert">{passwordRevealError}</p> : null}
+              <DialogFooter>
+                <Button type="button" variant="outline" disabled={verifyingPassword} onClick={() => setPasswordReveal(null)}>
+                  取消
+                </Button>
+                <Button type="submit" disabled={verifyingPassword}>
+                  {verifyingPassword ? "验证中…" : passwordReveal.action === "copy" ? "验证并复制" : "验证并显示"}
+                </Button>
+              </DialogFooter>
+            </form>
+          ) : mode === "list" || mode === "migrate" ? (
             <div className="space-y-4">
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -720,8 +801,9 @@ export function ChannelAPIKeysDialog({
                       </TableRow>
                     ) : (
                       items.map((item) => {
-                        const displayKey = revealedKeys[item.id] || maskKey(item.key)
-                        const isRevealing = revealingID === item.id
+                        const maskedKey = item.key_masked || maskKey(item.key)
+                        const displayKey = revealedKeys[item.id] || maskedKey
+                        const isRevealing = revealingIDs.has(item.id)
                         const isCurrentTarget = !!(isMigrate && channel && targetGroup && keyMatchesGroup(item, channel, targetGroup))
                         const migrationSourceGroup = channel ? sourceGroupLabel(item, channel, groups) : "未分组"
                         const selectionDisabled = isCurrentTarget || groupsLoading || targetValidationError != null
@@ -748,7 +830,7 @@ export function ChannelAPIKeysDialog({
                           <TableCell className="font-medium">{item.name || "未命名"}</TableCell>
                           <TableCell className="min-w-40">
                             {isMigrate ? (
-                              <span className="font-mono text-xs">{maskKey(item.key)}</span>
+                              <span className="font-mono text-xs">{maskedKey}</span>
                             ) : (
                               <Input
                                 readOnly
@@ -756,7 +838,7 @@ export function ChannelAPIKeysDialog({
                                 className="h-8 w-40 cursor-pointer truncate font-mono text-xs sm:w-48"
                                 title="点击显示完整密钥"
                                 disabled={isRevealing}
-                                onClick={() => void revealAndShow(item)}
+                                onClick={() => void handleReveal(item, "show")}
                               />
                             )}
                           </TableCell>
@@ -805,7 +887,7 @@ export function ChannelAPIKeysDialog({
                                 size="icon-sm"
                                 title="复制完整密钥"
                                 disabled={isRevealing}
-                                onClick={() => void revealAndCopy(item)}
+                                onClick={() => void handleReveal(item, "copy")}
                               >
                                 {isRevealing ? (
                                   <Loader2 className="size-4 animate-spin" />

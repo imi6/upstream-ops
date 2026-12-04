@@ -19,7 +19,9 @@ type apiKeyGroupBinding struct {
 }
 
 type apiKeyGroupCandidate struct {
-	binding apiKeyGroupBinding
+	binding                 apiKeyGroupBinding
+	hasExplicitMask         bool
+	passwordRevealAvailable bool
 }
 
 // APIKeyFingerprint 用于外部系统在本地匹配其已有的渠道 Key，不携带密钥原文。
@@ -134,6 +136,27 @@ func reuseAPIKeyMatchHint(old storage.ChannelAPIKeySnapshot, current apiKeyMatch
 	return current
 }
 
+// APIKey 的明文和显示掩码可以同时存在，提示哈希优先使用可与列表对照的掩码。
+func apiKeySnapshotHint(channelType storage.ChannelType, key connector.APIKey) (string, apiKeyMatchHint) {
+	if mask := strings.TrimSpace(key.KeyMasked); mask != "" {
+		if !maskedAPIKey(mask) {
+			return "", apiKeyMatchHint{}
+		}
+		hint := newAPIKeyMatchHint(mask)
+		if hint.prefix == "" && hint.suffix == "" {
+			return "", hint
+		}
+		return apiKeyHintHash(channelType, mask), hint
+	}
+	return apiKeyHintHash(channelType, key.Key), newAPIKeyMatchHint(key.Key)
+}
+
+func sameAPIKeyMatchHint(old storage.ChannelAPIKeySnapshot, current apiKeyMatchHint) bool {
+	return old.KeyHintVersion == apiKeyHintVersion &&
+		len([]rune(current.prefix)) == 3 && len([]rune(current.suffix)) == 4 &&
+		old.KeyPrefix == current.prefix && old.KeySuffix == current.suffix
+}
+
 func (s *APIKeyGroupSet) unavailableAPIKey(id int64) {
 	if s.unavailableKeyIDs == nil {
 		s.unavailableKeyIDs = make(map[int64]struct{})
@@ -172,18 +195,22 @@ func (s *APIKeyGroupSet) indexAPIKey(key connector.APIKey) {
 		binding.GroupName = strings.TrimSpace(key.GroupName)
 	}
 	s.bindings[key.ID] = binding
-	s.keyHintHashes[key.ID] = apiKeyHintHash(s.channelType, key.Key)
-	s.keyHints[key.ID] = newAPIKeyMatchHint(key.Key)
+	s.keyHintHashes[key.ID], s.keyHints[key.ID] = apiKeySnapshotHint(s.channelType, key)
 	if (binding.GroupID == nil || *binding.GroupID <= 0) && binding.GroupName == "" {
 		s.unavailableAPIKey(key.ID)
 		return
 	}
 	value := normalizeFingerprintAPIKey(s.channelType, key.Key)
 	if value != "" && !maskedAPIKey(value) {
+		s.keyHints[key.ID] = newAPIKeyMatchHint(key.Key)
 		s.rememberAPIKey(sha256.Sum256([]byte(value)), binding)
 		return
 	}
-	s.maskedKeys = append(s.maskedKeys, apiKeyGroupCandidate{binding: binding})
+	s.maskedKeys = append(s.maskedKeys, apiKeyGroupCandidate{
+		binding:                 binding,
+		hasExplicitMask:         strings.TrimSpace(key.KeyMasked) != "",
+		passwordRevealAvailable: key.PasswordRevealAvailable,
+	})
 }
 
 // ExportAPIKeyFingerprints 仅导出已持久化的快照，普通外部请求绝不访问上游。

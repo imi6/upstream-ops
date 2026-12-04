@@ -696,6 +696,7 @@ func deleteChannelAPIKey(c *gin.Context, d *Deps) {
 }
 
 func revealChannelAPIKey(c *gin.Context, d *Deps) {
+	c.Header("Cache-Control", "no-store")
 	id, err := uintParam(c, "id")
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
@@ -706,7 +707,22 @@ func revealChannelAPIKey(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, fmt.Errorf("密钥 ID 无效"))
 		return
 	}
-	key, err := d.ChannelSvc.RevealAPIKey(c.Request.Context(), id, keyID)
+	var input struct {
+		Password *string `json:"password"`
+	}
+	if c.Request.Body != nil && c.Request.Body != http.NoBody {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+		if err := c.ShouldBindJSON(&input); err != nil && err != io.EOF {
+			fail(c, http.StatusBadRequest, fmt.Errorf("密钥查看请求格式无效"))
+			return
+		}
+	}
+	var key string
+	if input.Password == nil {
+		key, err = d.ChannelSvc.RevealAPIKey(c.Request.Context(), id, keyID)
+	} else {
+		key, err = d.ChannelSvc.RevealAPIKeyWithPassword(c.Request.Context(), id, keyID, *input.Password)
+	}
 	if err != nil {
 		fail(c, http.StatusBadRequest, err)
 		return
