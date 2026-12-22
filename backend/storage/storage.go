@@ -137,6 +137,18 @@ func AutoMigrate(db *gorm.DB) error {
 		&NotificationLog{},
 		&NotificationCooldown{},
 		&MonitorLog{},
+		&GatewayGroup{},
+		&GatewayKey{},
+		&GatewayRoute{},
+		&GatewayProvider{},
+		&GatewayUsageLog{},
+		&ModelPriceOverride{},
+		&ModelEvalCase{},
+		&ModelEvalPlan{},
+		&ModelEvalRun{},
+		&ModelEvalResult{},
+		&ModelEvalSeriesState{},
+		&ModelEvalSettings{},
 	); err != nil {
 		return err
 	}

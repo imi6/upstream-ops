@@ -3,10 +3,13 @@ import { useNavigate } from "react-router-dom"
 import { useTheme } from "next-themes"
 import {
   Activity,
+  FlaskConical,
+  Github,
   Home,
   LogOut,
   Menu,
   Moon,
+  Network,
   RefreshCw,
   Settings,
   Sun,
@@ -210,6 +213,14 @@ export function MonitorHeader() {
                 <Trophy className="size-4" />
                 渠道排行榜
               </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => navigate("/gateway")}>
+                <Network className="size-4" />
+                请求网关
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => navigate("/model-tests")}>
+                <FlaskConical className="size-4" />
+                模型测试
+              </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => navigate("/settings")}>
                 <Settings className="size-4" />
                 系统设置
@@ -264,6 +275,23 @@ export function MonitorHeader() {
               </TooltipTrigger>
               <TooltipContent side="bottom" className="text-xs">
                 {"渠道排行榜"}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip delayDuration={200}>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="icon"
+                  onClick={() => navigate("/model-tests")}
+                  className="size-8 border-border bg-background text-foreground hover:bg-muted"
+                  aria-label="模型测试"
+                >
+                  <FlaskConical className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="text-xs">
+                {"模型测试"}
               </TooltipContent>
             </Tooltip>
 

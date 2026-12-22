@@ -15,6 +15,8 @@ import CaptchaPage from '@/app/captcha-page'
 import NotificationsPage from '@/app/notifications-page'
 import SettingsPage from '@/app/settings-page'
 import RankingsPage from '@/app/rankings-page'
+import GatewayPage from '@/app/gateway-page'
+import ModelTestsPage from '@/app/model-tests-page'
 import '@/app/globals.css'
 
 createRoot(document.getElementById('root')!).render(
@@ -30,6 +32,8 @@ createRoot(document.getElementById('root')!).render(
                     <Route index element={<DashboardPage />} />
                     <Route path="captcha" element={<CaptchaPage />} />
                     <Route path="notifications" element={<NotificationsPage />} />
+                    <Route path="gateway" element={<GatewayPage />} />
+                    <Route path="model-tests" element={<ModelTestsPage />} />
                     <Route path="settings" element={<SettingsPage />} />
                     <Route path="rankings" element={<RankingsPage />} />
                   </Route>

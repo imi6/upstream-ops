@@ -10,6 +10,7 @@ import (
 	"github.com/bejix/upstream-ops/backend/auth"
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/config"
+	"github.com/bejix/upstream-ops/backend/gateway"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/scheduler"
 	"github.com/gin-gonic/gin"
@@ -24,11 +25,13 @@ type Manager struct {
 	log              *slog.Logger
 	dispatcher       *notify.Dispatcher
 	channelSvc       *channel.Service
+	gatewaySvc       *gateway.Service
 	schedulerFactory SchedulerFactory
 	auth             *auth.Service
 	scheduler        *scheduler.Scheduler
 	proxyConfig      config.ProxyConfig
 	upstreamConfig   config.UpstreamConfig
+	gatewayConfig    config.GatewayConfig
 	externalAPI      config.ExternalAPIConfig
 }
 
@@ -43,10 +46,12 @@ func New(
 	log *slog.Logger,
 	dispatcher *notify.Dispatcher,
 	channelSvc *channel.Service,
+	gatewaySvc *gateway.Service,
 	authSvc *auth.Service,
 	schedulerSvc *scheduler.Scheduler,
 	proxyConfig config.ProxyConfig,
 	upstreamConfig config.UpstreamConfig,
+	gatewayConfig config.GatewayConfig,
 	schedulerFactory SchedulerFactory,
 ) *Manager {
 	return &Manager{
@@ -55,11 +60,13 @@ func New(
 		log:              log,
 		dispatcher:       dispatcher,
 		channelSvc:       channelSvc,
+		gatewaySvc:       gatewaySvc,
 		schedulerFactory: schedulerFactory,
 		auth:             authSvc,
 		scheduler:        schedulerSvc,
 		proxyConfig:      proxyConfig,
 		upstreamConfig:   upstreamConfig.WithDefaults(),
+		gatewayConfig:    gatewayConfig.WithDefaults(),
 	}
 }
 
@@ -85,6 +92,12 @@ func (m *Manager) CurrentUpstream() config.UpstreamConfig {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.upstreamConfig
+}
+
+func (m *Manager) CurrentGateway() config.GatewayConfig {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.gatewayConfig
 }
 
 func (m *Manager) CurrentExternalAPI() config.ExternalAPIConfig {
@@ -132,6 +145,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	secret := m.securitySecret
 	dispatcher := m.dispatcher
 	channelSvc := m.channelSvc
+	gatewaySvc := m.gatewaySvc
 	factory := m.schedulerFactory
 	oldScheduler := m.scheduler
 	m.mu.RUnlock()
@@ -172,6 +186,14 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		channelSvc.UpdateUpstreamConfig(cfg.Upstream)
 		channelSvc.UpdateExternalAPIConfig(externalAPI)
 	}
+	gwCfg := cfg.Gateway.WithDefaults()
+	if gatewaySvc != nil {
+		gatewaySvc.UpdateProxyConfig(cfg.Proxy)
+		gatewaySvc.UpdateUpstreamConfig(cfg.Upstream)
+		gatewaySvc.UpdateGatewayConfig(gwCfg)
+		gatewaySvc.UpdatePricingConfig(cfg.Pricing)
+	}
+
 	newScheduler := factory(cfg.Scheduler, cfg.Proxy)
 	if err := newScheduler.Start(); err != nil {
 		return nil, err
@@ -182,6 +204,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 	m.scheduler = newScheduler
 	m.proxyConfig = cfg.Proxy
 	m.upstreamConfig = cfg.Upstream.WithDefaults()
+	m.gatewayConfig = gwCfg
 	m.externalAPI = externalAPI
 	m.mu.Unlock()
 
@@ -189,7 +212,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 		oldScheduler.Stop()
 	}
 
-	sections := []string{"app", "auth", "externalAPI", "scheduler", "notifications", "retention", "proxy", "upstream"}
+	sections := []string{"app", "auth", "externalAPI", "scheduler", "notifications", "retention", "proxy", "upstream", "gateway", "pricing"}
 	if m.log != nil {
 		m.log.Info("runtime config applied",
 			"sections", sections,
@@ -199,7 +222,7 @@ func (m *Manager) ApplyFromFile() (*ApplyResult, error) {
 
 	return &ApplyResult{
 		AppliedSections: sections,
-		Message:         "app、auth、externalAPI、scheduler、notifications、retention、proxy、upstream 已立即生效",
+		Message:         "app、auth、externalAPI、scheduler、notifications、retention、proxy、upstream、gateway 已立即生效",
 	}, nil
 }
 

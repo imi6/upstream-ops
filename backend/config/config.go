@@ -1,4 +1,4 @@
-// Package config 定义应用配置结构体与默认值。
+// Package config 定义应用配置结构体与默认值（含 gateway 运行时参数）。
 package config
 
 import (
@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bejix/upstream-ops/backend/storage"
 	"github.com/spf13/viper"
@@ -23,6 +24,9 @@ type Config struct {
 	Notifications NotificationsConfig `mapstructure:"notifications" yaml:"notifications" json:"notifications"`
 	Proxy         ProxyConfig         `mapstructure:"proxy" yaml:"proxy" json:"proxy"`
 	Upstream      UpstreamConfig      `mapstructure:"upstream" yaml:"upstream" json:"upstream"`
+	Gateway       GatewayConfig       `mapstructure:"gateway" yaml:"gateway" json:"gateway"`
+	Pricing       PricingConfig       `mapstructure:"pricing" yaml:"pricing" json:"pricing"`
+	ModelEval     ModelEvalConfig     `mapstructure:"modelEval" yaml:"modelEval" json:"modelEval"`
 	Log           LogConfig           `mapstructure:"log" yaml:"log" json:"log"`
 }
 
@@ -71,8 +75,7 @@ type SecurityConfig struct {
 
 // AuthConfig 后台单用户登录配置。
 //
-// Enabled = false（默认）时后台管理 API 免 token，前端检测后跳过登录页。
-// 外部只读 API 始终使用自己的独立令牌，不受此开关影响。
+// Enabled = false（默认）时整套鉴权被关掉：/api/* 全部免 token，前端检测后跳过登录页。
 // 适合纯内网 / 反代后面的部署。需要公网暴露时必须显式 Enabled=true 并设强密码。
 //
 // Enabled=true 时 Username/Password 是写死的管理员凭据，TokenSecret 用于签发 HMAC token。
@@ -102,6 +105,8 @@ type RetentionConfig struct {
 	BalanceSnapshotsDays int    `mapstructure:"balanceSnapshotsDays" yaml:"balanceSnapshotsDays" json:"balanceSnapshotsDays"`
 	NotificationLogsDays int    `mapstructure:"notificationLogsDays" yaml:"notificationLogsDays" json:"notificationLogsDays"`
 	AnnouncementsDays    int    `mapstructure:"announcementsDays" yaml:"announcementsDays" json:"announcementsDays"`
+	// ModelEvalRunsDays 模型测试运行记录（含结果）保留天数；未结束的运行不清理。
+	ModelEvalRunsDays int `mapstructure:"modelEvalRunsDays" yaml:"modelEvalRunsDays" json:"modelEvalRunsDays"`
 }
 
 // NotificationsConfig 通知去抖策略。所有字段都是"少烦我"取向，默认不丢消息只合并。
@@ -137,11 +142,89 @@ type ProxyConfig struct {
 const (
 	DefaultUpstreamTimeoutSeconds = 30
 	DefaultUpstreamUserAgent      = "upstream-ops/0.1"
+
+	// 网关默认值（设置页可改；0/空表示使用下列默认）。
+	DefaultGatewayTempPauseSeconds           = 30
+	DefaultGatewayForwardTimeoutSeconds      = 600 // 10 分钟
+	DefaultGatewayModelsCacheTTLSeconds      = 60
+	DefaultGatewayMaxFailoverSwitches        = 8
+	DefaultGatewayRouteBatchConcurrency      = 8
+	DefaultGatewayUsageErrorBodyBytes        = 32 * 1024
+	DefaultGatewayUsageErrorMsgRunes         = 500
+	DefaultGatewayUsageErrorHeaderValueRunes = 8 * 1024
+	DefaultGatewayUsageErrorHeadersJSONBytes = 64 * 1024
+	DefaultGatewayStreamKeepaliveSeconds     = 15
+	DefaultGatewayStreamIdleTimeoutSeconds   = 120
+	DefaultGatewayStreamMaxLineBytes         = 8 << 20
 )
 
 type UpstreamConfig struct {
 	TimeoutSeconds int    `mapstructure:"timeoutSeconds" yaml:"timeoutSeconds" json:"timeoutSeconds"`
 	UserAgent      string `mapstructure:"userAgent" yaml:"userAgent" json:"userAgent"`
+}
+
+// PricingConfig 是网关模型价目表的远程同步配置。
+type PricingConfig struct {
+	Enabled                  bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
+	RemoteURL                string `mapstructure:"remoteURL" yaml:"remoteURL" json:"remoteURL"`
+	HashURL                  string `mapstructure:"hashURL" yaml:"hashURL" json:"hashURL"`
+	DataDir                  string `mapstructure:"dataDir" yaml:"dataDir" json:"dataDir"`
+	FallbackFile             string `mapstructure:"fallbackFile" yaml:"fallbackFile" json:"fallbackFile"`
+	UpdateIntervalHours      int    `mapstructure:"updateIntervalHours" yaml:"updateIntervalHours" json:"updateIntervalHours"`
+	HashCheckIntervalMinutes int    `mapstructure:"hashCheckIntervalMinutes" yaml:"hashCheckIntervalMinutes" json:"hashCheckIntervalMinutes"`
+	// ModelsDevURL 官方参考价来源（models.dev api.json），用带 ETag 的条件请求同步。
+	ModelsDevURL string `mapstructure:"modelsDevURL" yaml:"modelsDevURL" json:"modelsDevURL"`
+	// ModelsDevIntervalHours models.dev 同步间隔（小时）。
+	ModelsDevIntervalHours int `mapstructure:"modelsDevIntervalHours" yaml:"modelsDevIntervalHours" json:"modelsDevIntervalHours"`
+}
+
+// ModelEvalConfig 模型测试库配置。
+type ModelEvalConfig struct {
+	Dubias DubiasConfig `mapstructure:"dubias" yaml:"dubias" json:"dubias"`
+}
+
+// DubiasConfig dubias 指纹参考数据。数据未找到单独许可，不随程序或镜像分发：
+// 由部署方放到 DataDir（unified_bank.json + shared_detector.bin），或开启 AutoDownload 首次使用时下载并校验哈希。
+type DubiasConfig struct {
+	DataDir      string   `mapstructure:"dataDir" yaml:"dataDir" json:"dataDir"`
+	AutoDownload bool     `mapstructure:"autoDownload" yaml:"autoDownload" json:"autoDownload"`
+	Sources      []string `mapstructure:"sources" yaml:"sources" json:"sources"`
+	// DetectorSHA256 可选：锁定 shared_detector.bin（解压后）的哈希。
+	DetectorSHA256 string `mapstructure:"detectorSHA256" yaml:"detectorSHA256" json:"detectorSHA256"`
+}
+
+const (
+	DefaultPricingRemoteURL = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.json"
+	DefaultPricingHashURL   = "https://raw.githubusercontent.com/Wei-Shaw/model-price-repo/main/model_prices_and_context_window.sha256"
+	DefaultModelsDevURL     = "https://models.dev/api.json"
+)
+
+func (p PricingConfig) WithDefaults() PricingConfig {
+	if strings.TrimSpace(p.RemoteURL) == "" {
+		p.RemoteURL = DefaultPricingRemoteURL
+	}
+	if strings.TrimSpace(p.HashURL) == "" {
+		p.HashURL = DefaultPricingHashURL
+	}
+	if strings.TrimSpace(p.DataDir) == "" {
+		p.DataDir = "./data"
+	}
+	if strings.TrimSpace(p.FallbackFile) == "" {
+		p.FallbackFile = "./backend/gateway/pricing/default_prices.json"
+	}
+	if p.UpdateIntervalHours <= 0 {
+		p.UpdateIntervalHours = 24
+	}
+	if p.HashCheckIntervalMinutes <= 0 {
+		p.HashCheckIntervalMinutes = 10
+	}
+	if strings.TrimSpace(p.ModelsDevURL) == "" {
+		p.ModelsDevURL = DefaultModelsDevURL
+	}
+	if p.ModelsDevIntervalHours <= 0 {
+		p.ModelsDevIntervalHours = 6
+	}
+	return p
 }
 
 func (u UpstreamConfig) WithDefaults() UpstreamConfig {
@@ -152,6 +235,104 @@ func (u UpstreamConfig) WithDefaults() UpstreamConfig {
 		u.UserAgent = DefaultUpstreamUserAgent
 	}
 	return u
+}
+
+// GatewayConfig 网关运行时参数（转发超时、批量运维并发、用量错误落库截断等）。
+// 可在设置页保存并「应用配置」后立即生效；字段 ≤0 时回退默认值。
+type GatewayConfig struct {
+	// TempPauseSeconds 新建组默认临时暂停时长（秒），对应路由冷却。
+	TempPauseSeconds int `mapstructure:"tempPauseSeconds" yaml:"tempPauseSeconds" json:"tempPauseSeconds"`
+	// ForwardTimeoutSeconds 单次上游转发/流式 drain 超时（秒）。
+	ForwardTimeoutSeconds int `mapstructure:"forwardTimeoutSeconds" yaml:"forwardTimeoutSeconds" json:"forwardTimeoutSeconds"`
+	// ModelsCacheTTLSeconds 公开 /v1/models 列表缓存 TTL（秒）。
+	ModelsCacheTTLSeconds int `mapstructure:"modelsCacheTTLSeconds" yaml:"modelsCacheTTLSeconds" json:"modelsCacheTTLSeconds"`
+	// MaxFailoverSwitches 新建组默认最大顺延切换次数。
+	MaxFailoverSwitches int `mapstructure:"maxFailoverSwitches" yaml:"maxFailoverSwitches" json:"maxFailoverSwitches"`
+	// RouteBatchConcurrency 批量运维并发（探测模型 / ensure 密钥 / 同步模型 / 拉源分组）。
+	RouteBatchConcurrency int `mapstructure:"routeBatchConcurrency" yaml:"routeBatchConcurrency" json:"routeBatchConcurrency"`
+	// UsageError* 用量错误明细落库截断上限（字节或 rune）。
+	UsageErrorBodyBytes        int `mapstructure:"usageErrorBodyBytes" yaml:"usageErrorBodyBytes" json:"usageErrorBodyBytes"`
+	UsageErrorMsgRunes         int `mapstructure:"usageErrorMsgRunes" yaml:"usageErrorMsgRunes" json:"usageErrorMsgRunes"`
+	UsageErrorHeaderValueRunes int `mapstructure:"usageErrorHeaderValueRunes" yaml:"usageErrorHeaderValueRunes" json:"usageErrorHeaderValueRunes"`
+	UsageErrorHeadersJSONBytes int `mapstructure:"usageErrorHeadersJSONBytes" yaml:"usageErrorHeadersJSONBytes" json:"usageErrorHeadersJSONBytes"`
+	// StreamKeepaliveSeconds 已提交 SSE 流的下游保活间隔（秒）。
+	StreamKeepaliveSeconds int `mapstructure:"streamKeepaliveSeconds" yaml:"streamKeepaliveSeconds" json:"streamKeepaliveSeconds"`
+	// StreamIdleTimeoutSeconds 上游 SSE 收到有效数据后的最大空闲时长（秒）。
+	StreamIdleTimeoutSeconds int `mapstructure:"streamIdleTimeoutSeconds" yaml:"streamIdleTimeoutSeconds" json:"streamIdleTimeoutSeconds"`
+	// StreamMaxLineBytes 上游单条 SSE 行最大字节数。
+	StreamMaxLineBytes int `mapstructure:"streamMaxLineBytes" yaml:"streamMaxLineBytes" json:"streamMaxLineBytes"`
+}
+
+func (g GatewayConfig) WithDefaults() GatewayConfig {
+	if g.TempPauseSeconds <= 0 {
+		g.TempPauseSeconds = DefaultGatewayTempPauseSeconds
+	}
+	if g.ForwardTimeoutSeconds <= 0 {
+		g.ForwardTimeoutSeconds = DefaultGatewayForwardTimeoutSeconds
+	}
+	if g.ModelsCacheTTLSeconds <= 0 {
+		g.ModelsCacheTTLSeconds = DefaultGatewayModelsCacheTTLSeconds
+	}
+	if g.MaxFailoverSwitches <= 0 {
+		g.MaxFailoverSwitches = DefaultGatewayMaxFailoverSwitches
+	}
+	if g.RouteBatchConcurrency <= 0 {
+		g.RouteBatchConcurrency = DefaultGatewayRouteBatchConcurrency
+	}
+	if g.RouteBatchConcurrency > 64 {
+		g.RouteBatchConcurrency = 64
+	}
+	if g.UsageErrorBodyBytes <= 0 {
+		g.UsageErrorBodyBytes = DefaultGatewayUsageErrorBodyBytes
+	}
+	if g.UsageErrorMsgRunes <= 0 {
+		g.UsageErrorMsgRunes = DefaultGatewayUsageErrorMsgRunes
+	}
+	if g.UsageErrorHeaderValueRunes <= 0 {
+		g.UsageErrorHeaderValueRunes = DefaultGatewayUsageErrorHeaderValueRunes
+	}
+	if g.UsageErrorHeadersJSONBytes <= 0 {
+		g.UsageErrorHeadersJSONBytes = DefaultGatewayUsageErrorHeadersJSONBytes
+	}
+	if g.StreamKeepaliveSeconds <= 0 {
+		g.StreamKeepaliveSeconds = DefaultGatewayStreamKeepaliveSeconds
+	}
+	if g.StreamIdleTimeoutSeconds <= 0 {
+		g.StreamIdleTimeoutSeconds = DefaultGatewayStreamIdleTimeoutSeconds
+	}
+	if g.StreamMaxLineBytes <= 0 {
+		g.StreamMaxLineBytes = DefaultGatewayStreamMaxLineBytes
+	}
+	return g
+}
+
+func (g GatewayConfig) TempPause() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.TempPauseSeconds) * time.Second
+}
+
+func (g GatewayConfig) ForwardTimeout() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.ForwardTimeoutSeconds) * time.Second
+}
+
+func (g GatewayConfig) ModelsCacheTTL() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.ModelsCacheTTLSeconds) * time.Second
+}
+
+func (g GatewayConfig) StreamKeepalive() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.StreamKeepaliveSeconds) * time.Second
+}
+
+func (g GatewayConfig) StreamIdleTimeout() time.Duration {
+	g = g.WithDefaults()
+	return time.Duration(g.StreamIdleTimeoutSeconds) * time.Second
+}
+
+func (g GatewayConfig) StreamMaxLineSize() int {
+	return g.WithDefaults().StreamMaxLineBytes
 }
 
 type LogConfig struct {
@@ -240,6 +421,8 @@ func load(path string, withEnv bool) (*Config, string, error) {
 		return nil, "", fmt.Errorf("unmarshal config: %w", err)
 	}
 	cfg.Upstream = cfg.Upstream.WithDefaults()
+	cfg.Gateway = cfg.Gateway.WithDefaults()
+	cfg.Pricing = cfg.Pricing.WithDefaults()
 	if withEnv {
 		externalAPI, err := ExternalAPIWithEnv(cfg.ExternalAPI)
 		if err != nil {
@@ -324,6 +507,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("scheduler.retention.balanceSnapshotsDays", 90)
 	v.SetDefault("scheduler.retention.notificationLogsDays", 90)
 	v.SetDefault("scheduler.retention.announcementsDays", 90)
+	v.SetDefault("scheduler.retention.modelEvalRunsDays", 90)
 
 	v.SetDefault("auth.enabled", false)
 	v.SetDefault("auth.username", "admin")
@@ -351,6 +535,30 @@ func setDefaults(v *viper.Viper) {
 
 	v.SetDefault("upstream.timeoutSeconds", DefaultUpstreamTimeoutSeconds)
 	v.SetDefault("upstream.userAgent", DefaultUpstreamUserAgent)
+	v.SetDefault("pricing.enabled", true)
+	v.SetDefault("pricing.remoteURL", DefaultPricingRemoteURL)
+	v.SetDefault("pricing.hashURL", DefaultPricingHashURL)
+	v.SetDefault("pricing.dataDir", "./data")
+	v.SetDefault("pricing.fallbackFile", "./backend/gateway/pricing/default_prices.json")
+	v.SetDefault("pricing.updateIntervalHours", 24)
+	v.SetDefault("pricing.hashCheckIntervalMinutes", 10)
+	v.SetDefault("modelEval.dubias.dataDir", "./data/dubias")
+	v.SetDefault("modelEval.dubias.autoDownload", false)
+	v.SetDefault("pricing.modelsDevURL", DefaultModelsDevURL)
+	v.SetDefault("pricing.modelsDevIntervalHours", 6)
+
+	v.SetDefault("gateway.tempPauseSeconds", DefaultGatewayTempPauseSeconds)
+	v.SetDefault("gateway.forwardTimeoutSeconds", DefaultGatewayForwardTimeoutSeconds)
+	v.SetDefault("gateway.modelsCacheTTLSeconds", DefaultGatewayModelsCacheTTLSeconds)
+	v.SetDefault("gateway.maxFailoverSwitches", DefaultGatewayMaxFailoverSwitches)
+	v.SetDefault("gateway.routeBatchConcurrency", DefaultGatewayRouteBatchConcurrency)
+	v.SetDefault("gateway.usageErrorBodyBytes", DefaultGatewayUsageErrorBodyBytes)
+	v.SetDefault("gateway.usageErrorMsgRunes", DefaultGatewayUsageErrorMsgRunes)
+	v.SetDefault("gateway.usageErrorHeaderValueRunes", DefaultGatewayUsageErrorHeaderValueRunes)
+	v.SetDefault("gateway.usageErrorHeadersJSONBytes", DefaultGatewayUsageErrorHeadersJSONBytes)
+	v.SetDefault("gateway.streamKeepaliveSeconds", DefaultGatewayStreamKeepaliveSeconds)
+	v.SetDefault("gateway.streamIdleTimeoutSeconds", DefaultGatewayStreamIdleTimeoutSeconds)
+	v.SetDefault("gateway.streamMaxLineBytes", DefaultGatewayStreamMaxLineBytes)
 
 	v.SetDefault("log.level", "info")
 	v.SetDefault("log.format", "text")

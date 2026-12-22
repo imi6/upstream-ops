@@ -48,6 +48,11 @@ type Service struct {
 	apiKeyGroupSetCache sync.Map
 	// 按渠道串行化密钥变更与分组集合读取，避免并发重复拉取或回写旧缓存。
 	apiKeyGroupSetLocks sync.Map
+
+	// catalogCache 缓存"上游模型目录"（分组 → 模型归属）。
+	// 一次请求可能带上百个模型，切分组时不应重复打上游；TTL 见 catalogTTL。
+	catalogCacheMu sync.Mutex
+	catalogCache   map[uint]*catalogCacheEntry
 }
 
 func NewService(
@@ -65,6 +70,7 @@ func NewService(
 		Rates:        rates,
 		MonitorLogs:  monitorLogs,
 		Cipher:       cipher,
+		catalogCache: make(map[uint]*catalogCacheEntry),
 	}
 	if channels != nil {
 		s.APIKeySnapshots = channels.APIKeySnapshots()
@@ -161,7 +167,8 @@ func (s *Service) ApplyHTTPConfig(conn any) {
 //
 // 两种鉴权方式二选一：
 //   - Cookie：浏览器 DevTools 里拷出来的整条 Cookie 头（典型形如 session=xxxxx; ...）
-//   - AccessToken：NewAPI「个人设置 / 生成的系统访问令牌」即 user.access_token（32 位字符串）
+//   - AccessToken：NewAPI 访问令牌。新版（rc.41+）为「安全设置 / 访问令牌」创建的 nap_ 前缀带作用域令牌，
+//     旧版为个人设置页的 32 位系统访问令牌（新版站点会在过渡期后停用）。
 //     发给上游时走 Authorization 头而不是 Cookie 头，session 续期无关。
 //
 // UserID：上游账号 ID（NewAPI 个人设置页可见，作为 New-Api-User 请求头必填）
@@ -493,10 +500,10 @@ func validateCredential(channelType storage.ChannelType, mode storage.Credential
 		cookie := strings.TrimSpace(cred.Cookie)
 		accessToken := strings.TrimSpace(cred.AccessToken)
 		if cookie == "" && accessToken == "" {
-			return errors.New("NewAPI token 模式需要 Cookie 或系统访问令牌（二选一）")
+			return errors.New("NewAPI token 模式需要 Cookie 或访问令牌（二选一）")
 		}
 		if cookie != "" && accessToken != "" {
-			return errors.New("NewAPI token 模式 Cookie 与系统访问令牌只能二选一")
+			return errors.New("NewAPI token 模式 Cookie 与访问令牌只能二选一")
 		}
 		if strings.TrimSpace(cred.UserID) == "" {
 			return errors.New("NewAPI token 模式需要 User ID（在 NewAPI 个人设置页查看）")

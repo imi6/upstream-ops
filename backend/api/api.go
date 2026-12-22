@@ -13,6 +13,8 @@ import (
 	"github.com/bejix/upstream-ops/backend/channel"
 	"github.com/bejix/upstream-ops/backend/connector"
 	"github.com/bejix/upstream-ops/backend/crypto"
+	"github.com/bejix/upstream-ops/backend/gateway"
+	"github.com/bejix/upstream-ops/backend/modeleval"
 	"github.com/bejix/upstream-ops/backend/notify"
 	"github.com/bejix/upstream-ops/backend/runtimeconfig"
 	"github.com/bejix/upstream-ops/backend/storage"
@@ -40,6 +42,8 @@ type channelService interface {
 	GetSubscriptionUsage(ctx context.Context, channelID uint) (*connector.SubscriptionUsageInfo, error)
 	ListAPIKeys(ctx context.Context, channelID uint, query connector.APIKeyQuery) (*connector.APIKeyPage, error)
 	ListAPIKeyGroups(ctx context.Context, channelID uint) ([]connector.APIKeyGroup, error)
+	// GetUpstreamCatalog 拉取「分组 → 模型」上游目录（带 5 分钟缓存，fresh=true 强制刷新）。
+	GetUpstreamCatalog(ctx context.Context, channelID uint, fresh bool) (*connector.Catalog, error)
 	// ListAPIKeyGroupSet 拉取该渠道"已创建密钥的分组集合"，用于"仅显示已创建密钥的分组"开关。
 	ListAPIKeyGroupSet(ctx context.Context, channelID uint) (*channel.APIKeyGroupSet, error)
 	ExportAPIKeyFingerprints(ctx context.Context, channelID uint) (*channel.APIKeyFingerprintExport, error)
@@ -66,7 +70,15 @@ type Deps struct {
 	ChannelSvc    channelService
 	Monitor       monitorService
 	Dispatcher    *notify.Dispatcher
-	Log           *slog.Logger
+	Gateway       *gateway.Service
+	GatewayGroups *storage.GatewayGroups
+	GatewayKeys   *storage.GatewayKeys
+	GatewayUsage  *storage.GatewayUsageLogs
+	ModelPrices   *storage.ModelPriceOverrides
+	// ModelEvals / ModelEvalRunner 模型测试库；任一为 nil 时不注册 /api/model-evals。
+	ModelEvals      *storage.ModelEvals
+	ModelEvalRunner *modeleval.Runner
+	Log             *slog.Logger
 
 	// Frontend 可选：传入嵌入的前端 dist 文件系统。nil 表示不挂载（本地开发用 vite dev server）。
 	Frontend fs.FS
@@ -87,6 +99,15 @@ func Register(r *gin.Engine, d *Deps) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
+	// 网关公开入口不经过后台管理鉴权。
+	if d.Gateway != nil {
+		if d.Frontend != nil {
+			gateway.RegisterPublicWithoutRoot(r, d.Gateway)
+		} else {
+			gateway.RegisterPublic(r, d.Gateway)
+		}
+	}
+
 	// 外部只读接口使用独立令牌，不能复用或绕过后台鉴权。
 	registerExternalAPI(r, d)
 
@@ -105,6 +126,8 @@ func Register(r *gin.Engine, d *Deps) {
 		registerMonitorLogs(api, d)
 		registerDashboard(api, d)
 		registerSettings(api, d)
+		registerGatewayAdmin(api, d)
+		registerModelEvals(api, d)
 	}
 
 	if d.Frontend != nil {

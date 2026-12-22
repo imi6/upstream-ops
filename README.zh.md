@@ -5,6 +5,7 @@
 > 本项目基于 [worryzyy/upstream-hub](https://github.com/worryzyy/upstream-hub) 二次开发，感谢原作者 [@worryzyy](https://github.com/worryzyy) 的开源工作。
 
 > UpstreamOps 是一个面向 NewAPI / Sub2API 上游站点的集中监控与运维面板，用来统一管理上游账号、查看余额与消费、同步模型倍率、追踪倍率变化、维护上游 API Key、发起充值/兑换，并通过多种通知渠道推送余额告警、倍率变更、登录异常、监控异常和上游公告。
+同时内置 OpenAI / Claude / Responses / Gemini 兼容的请求转发网关：可创建网关密钥、绑定同步渠道或直连上游、按倍率与权重调度、协议互转、故障自动切换，并记录每次请求的用量与费用参考。
 
 
 ## ❤️赞助商
@@ -56,6 +57,78 @@ UpstreamOps 主要解决这些痛点：
 
 ## 功能概览
 
+### 请求转发网关
+
+- 提供兼容客户端入口（Bearer / `x-api-key`）：
+  - `GET /v1`（无嵌入前端时也可为 `GET /`）返回 endpoints 说明
+  - `GET /v1/models`、`GET /v1/usage`
+  - `POST /v1/chat/completions`、`POST /v1/completions`
+  - `POST /v1/responses`（OpenAI Responses，含 stream / 子路径）
+  - `POST /v1/messages`、`POST /v1/messages/count_tokens`（Anthropic）
+  - 透传类：`/v1/embeddings`、`/v1/images/*`、`/v1/videos/*` 等（改 model 后按上游 path 转发）
+  - `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`（默认 JSON 数组，`?alt=sse` 为 SSE）、`:countTokens`；`GET /v1beta/models`、`GET /v1beta/models/{model}`（Gemini）
+  - 兼容路径：`/chat/completions`、`/responses`、Codex `/backend-api/codex/*`、Antigravity `/antigravity/v1/*` 与 `/antigravity/v1beta/*` 等
+- **网关组**为配置单元：组内多把密钥共享路由、映射、模型列表与重试/顺延策略。
+- **路由来源**两种：
+  - **同步渠道**：绑定已监控的 NewAPI / Sub2API 渠道 + 源分组；可「确保上游密钥」自动创建/复用专用 API Key。
+  - **直连渠道（Provider）**：在网关内维护 base URL、API Key、默认计费倍率、鉴权样式与代理开关，无需先做监控渠道。
+- **路由密钥精准绑定**：「确保上游密钥」只为路由绑定各自的密钥，不再改动已有上游密钥（不改名、不改分组、不重置额度和有效期）；路由更换源分组时会清除旧绑定。不同渠道并发补齐，同一渠道内依次绑定。上游密钥被删除或过期时，可在路由行点「重新绑定 / 绑定密钥」，从该渠道现有密钥中选择。
+- 路由调度：源分组倍率换算（raw / ×100 / ÷100 / custom）+ 权重；组级升序/降序；可开启「倍率扫描后自动重排」。
+- 可视化模型映射（A→B、`*` 通配）与模型列表（从上游拉取去重 / 自定义 / auto·manual·hybrid）；支持按路由预览、同步与探测。
+- **协议互转**（含非流式与 SSE 增量）：
+  - OpenAI Chat ↔ Anthropic Messages
+  - OpenAI Chat ↔ OpenAI Responses
+  - Anthropic ↔ OpenAI Responses
+  - Gemini ↔ OpenAI Chat / Anthropic / OpenAI Responses（以 Chat 为中转）
+  - 路由 `upstream_protocol`：`auto` / `openai`（Chat）/ `openai_responses` / `anthropic` / `gemini`
+  - 推理强度：四种协议的推理参数先统一成同一种意图，再写成目标协议的格式。档位与预算换算表为 minimal 512 / low 1024 / medium 8192 / high 24576 / xhigh 32768 / max 128000。
+    - 转 Anthropic：写 `thinking.budget_tokens`，不低于 1024 且小于 `max_tokens`；`none` 或 `max_tokens` 放不下 1024 时不开启 thinking；开启时去掉自定义 `temperature` / `top_p`。
+    - 转 OpenAI：`max` 转为 `xhigh`，不认识的档位不下发。Anthropic 来源先读 `output_config.effort`，其次按 `thinking.budget_tokens` 所在区间换算；`thinking.adaptive` 未指定强度时按 `high`。
+    - 转 Gemini：按模型名里的版本选写法。gemini-2.5 只写 `thinkingConfig.thinkingBudget`，按系列限幅：flash 不超过 24576，flash-lite 为 512–24576，pro 为 128–32768；pro 不能关闭思考，`none` 写 128。gemini-3 及以上写 `thinkingLevel`：Flash 用 minimal / low / medium / high；其它型号只有 low / high，minimal 归 low，medium 归 high。Gemini 3 不能关闭思考，`none` 写最低档。`auto` 一律写 `thinkingBudget=-1`。没有版本号的别名（如 `gemini-flash-latest`）按预算写，上限 32768。2.0 及更早的模型不支持思考，会去掉 `thinkingConfig`。从其它协议转过来并开启思考时，同时打开 `includeThoughts`，思考摘要以 `reasoning_content` 返回。
+    - Gemini 来源：`thinkingLevel` 优先，其次 `thinkingBudget`（`-1` 动态，`0` 关闭）。转 OpenAI 时，`0` 和 `-1` 都不下发 `reasoning_effort`；转 Anthropic 时直接用原始预算，`0` 写成 `thinking.disabled`。用量记录的推理档位同样会读 `thinkingConfig`。
+  - 模型名后缀：`model(档位)` 或 `model(预算)`，例如 `gpt-5(high)`、`claude-sonnet-4-6(16384)`、`(none)`、`(0)` 关闭、`(auto)`、`(-1)` 动态。后缀在路由匹配、模型映射和计价前剥掉，并覆盖请求体里的推理参数；映射目标也可以带后缀，优先于客户端后缀。无法识别的括号内容原样保留。Gemini 的 URL 模型名同样支持，例如 `/v1beta/models/gemini-2.5-flash(16384):generateContent`。
+- **Gemini 兼容**（`/v1beta`，入站协议记为 `gemini`）：
+  - 请求：支持 `contents` / `parts`、`systemInstruction`；`generationConfig` 中的 temperature / topP / maxOutputTokens / stopSequences / candidateCount / responseMimeType / responseSchema / responseJsonSchema / thinkingConfig；`tools.functionDeclarations`；`toolConfig.functionCallingConfig`（AUTO 和 VALIDATED 映射为 auto，NONE 为 none，ANY 映射为 required，只允许一个函数时直接指定该函数）。多模态支持 `inlineData`（图片 / 音频 / 文件）和 `fileData`；多轮历史支持 `functionCall` / `functionResponse`。
+  - 响应：返回 `candidates`、`finishReason`（STOP / MAX_TOKENS / SAFETY / OTHER）和 `usageMetadata`。`promptTokenCount` 含缓存，`cachedContentTokenCount` 是其中的明细；`candidatesTokenCount` 不含思考，`thoughtsTokenCount` 单列。计费时缓存只算一次。错误体为 `{"error":{"code","message","status"}}`。
+  - 流式：`streamGenerateContent` 默认输出 JSON 数组，带 `alt=sse` 时输出 SSE。
+  - thoughtSignature：Gemini 的 `thoughtSignature` 放在 Chat tool_call 的 `extra_content.google.thought_signature` 里携带，回程时还原，多轮工具调用的签名会原样回到 Gemini。发往 Gemini 3 上游时，如果历史里某一步的第一个 functionCall 缺签名，补占位签名 `skip_thought_signature_validator`。
+  - `countTokens`：有显式 gemini 协议的路由时转发上游 `:countTokens`；否则本地估算（约 4 字符 / token，每张图片按 258），返回 `{"totalTokens":N}`。
+  - 模型列表：`GET /v1beta/models` 与 `/v1/models` 同源，始终是 Gemini 格式。带 `pageSize` 时分页并返回 `nextPageToken`，不带时返回全部。`/v1beta/models/{model}` 返回单个模型，不存在时返回 404。
+  - 限制：`googleSearch` / `codeExecution` 等内置工具、`safetySettings`、`cachedContent` 不会传给非 Gemini 上游。Chat 没有按 URI 引用非图片文件的写法，这类 `fileData` 会变成一段文本说明。上游为 Responses 的流式响应，末块不带 `usageMetadata`（用量记录和计费仍按上游返回的用量）。
+- **Gemini 上游**：路由或直连渠道设置 `upstream_protocol=gemini` 后生效；`auto` 不会自动选 gemini。
+  - 请求路径按模型和是否流式生成：`/v1beta/models/{m}:generateContent` 或 `:streamGenerateContent?alt=sse`。请求体里不带 `model` / `stream`。
+  - 鉴权用 `x-goog-api-key`；直连渠道的鉴权方式选「仅 Bearer」时改用 `Authorization`。
+  - 用量从 `usageMetadata` 解析。
+  - 收到带 `finishReason` 的块之后 EOF，视为正常结束。没有 finishReason 就断开、200 但无数据、200 但返回 JSON 错误体，都按失败处理，未提交时可以顺延。
+  - 拉取模型时走 `GET /v1beta/models`。
+- 故障转移：网络错误、429、5xx 临时暂停并顺延；组可开「4xx 顺延」；支持组级重试次数、最大切换次数、冷却秒数。
+- **首字超时**（可选）：在仍有可顺延路由时，对首字节等待限时，加速切换到下一条路由。
+- **系统提示词注入**（组级）：按规则顺序注入，可作用于全部 Key 或指定 Key；覆盖 Chat `system`、Responses `instructions`、Anthropic `system`、Gemini `systemInstruction`（HTTP 与 Responses WebSocket）。
+- **`service_tier` 策略**（组级）：匹配 `all` / `default` / `priority` / `flex`（并规范化 `fast` → `priority`）；动作支持透传、过滤、强制 `default` / `priority`、或拦截。
+- **Responses WebSocket**：`/v1/responses` 支持 Upgrade；会话中不可切换协议，仅 Responses 能力路由可接入。
+- **Responses 工具桥接**：Responses→Chat/Anthropic 降级时保留 custom tools、namespaced tools 与 `tool_search` 往返语义。
+- **图片 / 视频计费输入**：从 image/video 接口与 Responses 图片生成工具用量解析请求数、分辨率档位与时长，用于费用估算。
+- User-Agent：路由级 `passthrough` / `group` / `custom`；管理侧拉模型、探测会回落默认 UA。
+- 使用记录对齐 sub2api 字段：endpoint、协议、tokens（含缓存读写分桶）、费用、延迟、首字延迟、成功/失败与上游错误详情；提供列表、stats、模型筛选项与清理。
+- 计费：官方参考价统一以 [models.dev](https://models.dev) 为准（可在「价格」页覆盖）+ `actual_cost = base_cost × 账号计费倍率`（共用倍率换算规则）。
+- 运行时参数（系统设置 `gateway` 段可热更新）：转发超时、模型列表缓存 TTL、默认暂停秒数、批量运维并发、用量错误落库截断等。
+- 管理入口：Dock「请求网关」页面（`/gateway`）；管理 API 前缀 `/api/gateway/*`（需后台鉴权）。
+
+### 模型测试
+
+- 「模型测试」页面（`/model-tests`）通过真实网关测试模型：请求在进程内直接进入 `/v1/*` 路由并使用选定的网关密钥，路由、模型映射、故障转移、计费和用量日志与客户端请求完全一致。测试请求的 `User-Agent` 为 `UpstreamOps-ModelEval/<版本号>`。
+- 一次运行按 **模型 × 用例 × 协议 × 推理强度 × 重复次数** 展开。协议支持 OpenAI Chat、OpenAI Responses、Anthropic Messages；推理强度复用网关统一推理层（`none` … `max` / `auto`，Anthropic 换算为 `thinking` 预算）。
+- 每条结果记录 token、网关侧与客户端侧耗时和首字时间、TPS、费用、request id、上游渠道与模型、尝试次数、请求强度，以及从用量日志回读的强度（不一致时标记）。
+- 内置用例 `candy.v1`（codex-candy-eval 糖果题，答案 21）、`pelican.html.v1`（鹈鹕骑车 HTML，结构检查后人工复核）和 `dubias.fingerprint.v1`（dubias 模型指纹）只读，每次运行前按 SHA-256 校验原文；自定义用例支持正则、HTML、指纹判定和人工复核。
+- HTML 结果在隔离预览中查看（`sandbox=""` iframe + CSP + 服务端清洗，脚本、表单、导航和外部资源都不会执行），待复核结果可以打分（通过 / 不通过，可选 1–5 分）并写备注，复核会更新序列状态并触发失败 / 恢复通知。
+- 计划支持 5 字段 cron + 时区、单次费用上限、全局每日预算、组合数上限、通知策略，以及连续失败自动停用。
+
+### 本项目扩展功能
+
+- `/rankings` 排行榜页面根据本地监控数据展示当日消费和余额排名，支持按渠道类型、标签、暂停渠道及榜单数量筛选，并提示缺失或过期的采集数据。
+- 外部分组倍率 API（`GET /api/external/v1/channel-rates` 和 `GET /api/external/v1/channels/{channel_id}/group-rates`）返回本地持久化的分组倍率和 Key 匹配信息。独立数据表保存密钥所属分组、SHA-256 指纹和有限的脱敏前后缀，不保存完整 Key。启用授权后会在启动时及定时倍率扫描期间后台同步；普通读取不访问上游，只有显式传入 `force_refresh` 才会即时刷新。
+- 外部 API 有独立的「仅显示已创建密钥的分组」设置，只限制外部接口返回内容，不影响网关和通知设置查看全部分组。NewAPI 可用返回的指纹和脱敏提示在本地匹配自己的渠道 Key。详细说明见[外部分组倍率 API 文档](docs/external-api.zh.md)。
+- Sub2API 密钥管理支持通过账户密码授权查看受密封保护的上游 Key，要求站点使用 HTTPS；密码仅用于本次查看流程，不作为密钥内容保存。
 ### 上游渠道管理
 
 - 支持 NewAPI / Sub2API 两类上游。
@@ -71,7 +144,8 @@ UpstreamOps 主要解决这些痛点：
 - 支持按名称、账号、站点地址、备注或标签搜索渠道，按状态（健康 / 低余额 / 登录失败 / 尚未采集 / 已暂停）或标签筛选，并按名称、账号（中文按拼音）、健康状态或余额排序。
 - 支持为渠道添加自定义标签和备注，标签可直接用于筛选。
 - 渠道卡片显示登录账号；渠道列表每页显示数量会保存在浏览器中，刷新后保持不变。
-- 支持「仅显示已创建密钥的分组」开关：开启后渠道卡片、分组对话框、倍率面板和倍率变动通知只关注已创建密钥的分组；通知设置仍可看到全部分组，本地倍率快照也始终保留全量。
+- 支持「仅显示已创建密钥的分组」开关：开启后渠道卡片、分组对话框、倍率面板和倍率变动通知只关注已创建密钥的分组；网关转发和通知设置仍可看到全部分组，本地倍率快照也始终保留全量。
+- 在渠道卡片上点击分组可展开该分组的上游模型：NewAPI 从上游 `/api/pricing` 解析分组 → 模型、分组倍率与阶梯计费；Sub2API 优先读取上游「模型广场」（`/api/v1/model-plaza`，v0.1.168 及以上），其次读取「可用渠道」（`/api/v1/channels/available`），展示分组 → 模型、分组倍率（有专属倍率时用专属倍率）和模型标价（美元 / 百万 token，未乘分组倍率）。这两项需要站长在 Sub2API 系统设置中开启，都没开时会显示说明提示。
 - 删除上游渠道时会自动清理相关快照、倍率、公告、通知冷却和通知日志。
 
 ### 余额与消费监控
@@ -208,6 +282,7 @@ UpstreamOps 主要解决这些痛点：
 - 并发数量。
 - 监控日志、余额快照、通知日志保留天数。
 - 上游公告保留天数。
+- 模型测试运行记录保留天数。
 - 倍率变化通知合并策略。
 - 倍率变化最小推送百分比。
 - 余额低告警冷却时间。
@@ -284,7 +359,7 @@ IMAGE_TAG=latest
 生产环境建议锁定具体版本，例如：
 
 ```env
-IMAGE_TAG=v0.0.10
+IMAGE_TAG=v0.0.12
 ```
 
 ## MySQL 部署
@@ -468,11 +543,14 @@ POST /api/settings/proxy/test
 - `cookie`：浏览器开发者工具中复制的 Cookie。
 - `user_id`：NewAPI 个人设置页中的用户 ID。
 
-NewAPI token 模式同样支持使用系统访问令牌（`user.access_token`，即 NewAPI 个人设置页生成的「系统访问令牌」，32 位字符串）鉴权。改用 `access_token` 字段代替 `cookie`，二者互斥；`user_id` 仍必填：
+NewAPI token 模式同样支持使用访问令牌鉴权。改用 `access_token` 字段代替 `cookie`，二者互斥；`user_id` 仍必填：
+
+- 新版 NewAPI（rc.41 及以上）：在「安全设置 / 访问令牌」创建 `nap_` 开头的带作用域令牌，需要勾选 `profile:read`、`api_key:read`、`api_key:write`、`api_key:reveal`、`usage:read`、`wallet:read`、`wallet:write`。缺少作用域时渠道会提示具体缺哪一项。
+- 旧版 NewAPI：个人设置页生成的 32 位「系统访问令牌」（`user.access_token`）。新版站点会在首次升级 30 天后停用这类旧令牌，届时渠道会提示改用新令牌。
 
 ```json
 {
-	"access_token": "your-system-access-token",
+	"access_token": "nap_your-access-token",
 	"user_id": "123"
 }
 ```
@@ -663,6 +741,12 @@ Webhook 请求体示例：
 - `subscription_weekly_remaining_low`：订阅周剩余用量低于阈值。
 - `subscription_monthly_remaining_low`：订阅月剩余用量低于阈值。
 - `subscription_expiring`：订阅即将到期。
+- `model_eval_failed`：模型测试序列开始失败（`on_fail` 策略下每次失败都发），或计划因连续失败被自动停用。
+- `model_eval_recovered`：失败的模型测试序列重新通过。
+- `model_eval_run_completed`：模型测试计划运行结束（仅 `always` 策略）。
+- `model_eval_budget_exceeded`：模型测试运行达到单次费用上限或每日预算，或定时运行因预估超限未启动。
+- `model_eval_review_pending`：模型测试运行结束时有新的人工复核项（每次运行最多一条汇总）。
+- `model_eval_fingerprint_mismatch`：dubias 指纹排名不在计划的期望模型族内。
 
 ## 上游公告同步说明
 
@@ -749,6 +833,7 @@ GET /api/channels?page=1&page_size=20
 GET /api/channels?page=1&page_size=-1  (返回全部)
 GET /api/channels?page=1&page_size=20&q=vip&status=healthy&tag=备用&sort=balance&order=desc
 POST /api/channels/:id/clear-login-info
+GET /api/channels/:id/upstream-catalog
 ```
 
 分页模式（带 `page` / `page_size`）支持以下可选参数，不带分页参数的全量列表会忽略它们：
@@ -774,6 +859,425 @@ POST /api/channels/:id/clear-login-info
   "pages": 1
 }
 ```
+
+## 请求网关使用说明
+
+请求网关把多个上游（已监控的 NewAPI/Sub2API 渠道，或网关内维护的直连 Provider）聚合成统一的 OpenAI / Anthropic / Responses 兼容入口。客户端只持有一把**网关密钥**；真实上游密钥、倍率、协议与故障切换都由服务端处理。
+
+### 概念一览
+
+| 概念 | 说明 |
+|------|------|
+| **网关组 (Group)** | 配置单元：路由表、组级模型映射、模型列表、重试/顺延/冷却/首字超时、组级 UA |
+| **网关密钥 (Key)** | 客户端鉴权用；绑定到组；支持额度、IP 黑白名单；明文只在创建/揭示时可见 |
+| **路由 (Route)** | 一条可调度的上游目标：同步渠道+源分组，或直连 Provider；含权重、倍率换算、协议、UA 策略 |
+| **直连渠道 (Provider)** | 网关内维护的 base URL + API Key + 默认计费倍率等，无需先做成监控渠道 |
+| **模型映射** | 客户端模型名 → 上游模型名；组映射与路由映射可叠加（先路由后组）；支持 `"*"` 通配 |
+| **模型列表** | 暴露给 `/v1/models` 的清单；`auto` / `manual` / `hybrid` 三种维护模式 |
+
+### 推荐上手流程
+
+1. **准备上游**
+   - 方式 A：在监控里已有 NewAPI/Sub2API 渠道，并知道要用的源分组。
+   - 方式 B：在网关页「直连渠道」新建 Provider（填 base URL、密钥、协议与默认计费倍率）。
+2. **创建网关组**
+   设置排序方向（倍率升/降）、是否扫描后重排、重试与顺延、可选首字超时、组级 UA。
+3. **添加路由**
+   选 monitor 或 provider；配置权重、倍率换算、`upstream_protocol`、UA 模式；保存后可点「确保上游密钥」（仅 monitor 路由）。
+4. **模型**
+   配置组/路由映射；用「预览 / 同步 / 探测」维护模型列表。
+5. **创建网关密钥**
+   把明文 `sk-...` 交给客户端（只显示一次，之后需用「揭示」）。
+6. **客户端**
+   Base URL 指向本服务（如 `http://host:8080`），路径用 `/v1/...`，鉴权见下。
+
+### 客户端鉴权
+
+```http
+Authorization: Bearer sk-...
+```
+
+或：
+
+```http
+x-api-key: sk-...
+```
+
+Gemini `/v1beta/*` 另外支持 `x-goog-api-key: sk-...`（Gemini SDK 默认方式）和 `?key=sk-...`；查询参数只在 `/v1beta` 下生效。
+
+鉴权规则：
+
+- 密钥须为 **active**，所属组须为 **active**。
+- 若配置了 IP 白名单，请求 IP 必须命中白名单；若配置了黑名单，命中则拒绝。
+- 若设置了额度 `quota > 0`，则 `quota_used >= quota` 时拒绝。
+- 鉴权失败时按客户端协议返回错误体（OpenAI / Anthropic 形态）。
+
+### 公开端点（无需后台登录）
+
+下列路径由网关注册，**使用网关密钥**访问（与管理后台 `/api/*` 分离）：
+
+| 类别 | 路径 |
+|------|------|
+| 发现 | `GET /v1`（无 SPA 时也可 `GET /`）返回 endpoints 列表 |
+| 模型 | `GET /v1/models`；Codex `GET /backend-api/codex/models`；Gemini `GET /v1beta/models` |
+| Chat | `POST /v1/chat/completions`、`POST /v1/completions`；别名 `POST /chat/completions` |
+| Responses | `POST /v1/responses`、`POST /v1/responses/*`；别名 `/responses`、`/backend-api/codex/responses` |
+| Anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens`；Antigravity 前缀同 Messages |
+| Gemini | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`；Antigravity 前缀 `/antigravity/v1beta` 相同 |
+| 透传 | embeddings / images / videos / alpha 等：改 model 后按上游 path 转发，不做 chat↔messages 转换 |
+| 用量 | `GET /v1/usage`（依赖网关密钥） |
+
+流式：请求体 `stream: true`（或等价字段）时走 SSE；Chat 流式会尽量强制 `stream_options.include_usage` 以便末帧统计 usage。
+
+### 请求处理流程（简述）
+
+```text
+客户端 → 鉴权(密钥/IP/额度) → 读 body → 取 model
+       → 按组策略排序可调度路由
+       → 对每条路由:
+            模型映射 → 解析上游协议(auto/固定)
+            → 必要时协议转换 body / path
+            → 发起上游 HTTP（可选首字超时）
+            → 成功则回写客户端（流式可增量转换）并记 usage
+            → 失败且可顺延则临时暂停路由，试下一条
+       → 全部失败则返回最后错误
+```
+
+### 协议与互转
+
+| 入站（客户端） | 上游（路由） | 行为 |
+|----------------|--------------|------|
+| Chat | Chat | 同形态；流式可补 include_usage |
+| Chat | Anthropic | body + path 转换；SSE 增量或缓冲转换 |
+| Chat | Responses | 转 `/v1/responses` |
+| Anthropic | Anthropic | 同形态 |
+| Anthropic | Chat / Responses | 互转 |
+| Responses | Chat / Anthropic / Responses | 互转或同形态 |
+| Gemini | Chat / Anthropic / Responses | 经 Chat 中转互转（含流式） |
+| Gemini | Gemini | 同形态，只换上游模型路径 |
+| Chat / Anthropic / Responses | Gemini | 经 Chat 中转互转（含流式） |
+| embeddings 等透传 | 任意 | 不转 chat/messages 语义，只改 model |
+
+路由字段 `upstream_protocol`：
+
+- `auto`：模型名像 Claude 系 → Anthropic；否则跟随入站（Chat 入站不会静默升到 Responses；Gemini 入站走 Chat）
+- `openai` / `openai_chat`：上游 Chat Completions
+- `openai_responses`：上游 Responses
+- `anthropic`：上游 Messages
+- `gemini`：上游 Gemini generateContent（只能显式选择，`auto` 不会选）
+
+### 调度与计费倍率
+
+- 仅 **enabled** 且未在临时暂停期内的路由参与调度。
+- 排序：有效倍率（组方向 asc/desc）→ 权重 → position。
+- 有效倍率（网关路由倍率换算）：
+  1. `custom` → 使用自定义值
+  2. 能匹配源分组 → 用实时 ratio 按 raw / ×100 / ÷100 换算
+  3. 否则用路由上已落库的「账号计费倍率」
+  4. 再回落换算默认值
+- 开启组的「倍率扫描后重排」时，定时倍率扫描结束后会重写相关组的路由顺序与计费倍率快照。
+- 费用：`base_cost` 按模型单价 × token 桶；`actual_cost = base_cost × 账号计费倍率`（只乘一次）。
+- 单价来源，从高到低：
+  1. 「价格」页的覆盖价；
+  2. models.dev 官方参考价：只取原厂平台（openai、anthropic、google、xai、deepseek、mistral、moonshotai、zhipuai、minimax、alibaba），同名模型以原厂为准，不在转售平台之间取价；
+  3. LiteLLM 价目表（`pricing.remoteURL`）：补 models.dev 缺的字段（priority 价、1h 缓存写入等），图片 / 按次等非 token 计费的模型直接以它为准；
+  4. 少量硬编码回退（如 grok-build、deepseek-chat 系）。
+- models.dev 每 `pricing.modelsDevIntervalHours`（默认 6）小时用 ETag 条件请求同步一次，未变化时上游返回 304；同步结果裁剪后落盘到 `pricing.dataDir/models_dev_prices.json`。离线时依次使用本地缓存和镜像内置快照。
+- 模型名匹配会依次尝试：原名、去组织前缀、去日期 / `-latest` / `-thinking` 后缀、版本号 `4-5` 与 `4.5` 互换。
+- 长上下文：models.dev 的上下文分档是绝对价，输入上下文（输入 + 缓存读写）超过阈值后整单按该档计价。
+- 推理 token 的单价与输出价不同时单独计价；覆盖价可按推理等级配置整单倍率（如 `{"high":1.2}`，未配置的等级按 1 倍）。
+- 缓存写入：Anthropic 5m / 1h，以及 OpenAI 30m / 12h（`cache_write_tokens_details`）分别计价；未配置专属价时按普通缓存写入价。
+
+### 故障转移与首字超时
+
+- 默认可顺延：无响应、429、5xx；组开启「4xx 顺延」时全部 4xx 也可顺延。
+- 失败路由可写入临时不可调度截止时间（冷却秒数，默认来自 `gateway.tempPauseSeconds` / 组配置）。
+- 组级：`retry_count`、`failover_max`、`cooldown_seconds`。
+- **首字超时**：配置后，仅当「本请求仍可切换到其它路由」时启用；最后一条可试路由会关闭首字掐断，避免无意义超时。
+- 流式一旦已向客户端提交有效 SSE，一般不再切换路由（避免半截双流）。
+- 上游返回 2xx 但没有任何 SSE 事件（空流，或状态码 200 却带着 JSON 错误体）时按失败处理：不向客户端写出，错误详情留存最多 2KB 上游文本，并顺延到下一条路由。`:PING` 这类纯注释帧不算首字。
+
+### 模型列表模式
+
+- `auto`：主要来自各路由上游 `/models` 同步结果去重合并。
+- `manual`：以手工/自定义清单为准。
+- `hybrid`：同步结果与自定义项合并。
+管理页可「预览」「同步」「按模型探测」；公开 `GET /v1/models` 有短时缓存（`gateway.modelsCacheTTLSeconds`）。
+
+### User-Agent
+
+路由 `user_agent_mode`：
+
+- `passthrough`：转发路径不重写客户端 UA
+- `group`：使用组级 UA（空则不重写）
+- `custom`：使用路由自定义 UA
+
+管理侧拉模型 / 探测无客户端 UA 时，空结果会回落到 `upstream.userAgent` 或内置默认。
+
+### 请求 ID 与排障
+
+- 网关为每次请求生成独立的 **X-Upstream-Ops-Request-Id**（24 位 hex），用于用量记录关联；**不会**用客户端自带的 `X-Request-Id` 作为主键，避免重放污染。
+- 客户端的 request id 头会原样转上游；响应中附加网关专用头，不覆盖上游/客户端的 `X-Request-Id`。
+- 用量页可按 request id、模型、组、成功失败筛选；失败记录含截断后的上游错误摘要与（脱敏）响应头。
+
+### 路由来源：监控渠道 vs 直连 Provider
+
+| | **Monitor 路由** | **Provider 路由** |
+|--|------------------|-------------------|
+| 上游从哪来 | 已监控的 NewAPI/Sub2API 渠道 + 源分组 | 网关内 Provider（base URL + 密钥） |
+| 密钥 | 可「确保上游密钥」创建/复用专用源 Key | Provider 自身密钥；不走 ensure |
+| 计费倍率 | 可跟源分组实时 ratio + 换算 | 默认用 Provider 默认计费倍率；也可 custom |
+| 适用场景 | 与余额/倍率监控同一套渠道 | 临时上游、未纳入监控的直连 API |
+
+同一组可混用两类路由；调度与故障转移规则相同。
+
+### 用量与计费记录
+
+每次转发（成功或失败）会尽量落一条用量记录，字段风格对齐 sub2api，便于对账：
+
+- 关联：网关 request id、组、密钥、路由、endpoint、入站/上游协议
+- Token：prompt / completion / total，以及缓存读写等分桶（上游有则记）
+- 费用：`base_cost`（模型单价 × token）、`actual_cost`（再乘账号计费倍率一次），并保存价格来源与当次生效的输入 / 输出 / 缓存读写单价快照
+- 时延：总延迟、首字延迟（流式）
+- 结果：成功 / 失败；失败含截断后的上游错误摘要与脱敏响应头
+
+管理页：列表筛选、stats 聚合、按模型筛选项、清理接口。客户端可用 `GET /v1/usage`（网关密钥）查看自身用量（以接口实际返回为准）。
+
+### 兼容路径速查
+
+除标准 `/v1/*` 外还注册了别名与多产品路径，便于把现有客户端 Base URL 指过来：
+
+| 客户端习惯路径 | 网关行为 |
+|----------------|----------|
+| `/chat/completions`、`/embeddings` | 等同对应 `/v1/...` Chat 系转发 |
+| `/responses`、`/backend-api/codex/responses` | Responses |
+| `/backend-api/codex/models` | 模型列表 |
+| `/v1beta/models/*`、`/antigravity/v1beta/models/*` | Gemini 原生接口：模型列表、生成、流式、计数 |
+| `/antigravity/v1/messages`、`/antigravity/v1/models` | Anthropic Messages / 模型 |
+
+完整列表以运行中 `GET /v1` 的 endpoints 发现响应为准。
+
+### 配置示例
+
+**Chat 客户端 → Claude 上游（路由协议 anthropic）**
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-你的网关密钥" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "messages": [{"role":"user","content":"hi"}],
+    "stream": false
+  }'
+```
+
+**Anthropic 客户端**
+
+```bash
+curl -s http://127.0.0.1:8080/v1/messages \
+  -H "x-api-key: sk-你的网关密钥" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "max_tokens": 256,
+    "messages": [{"role":"user","content":"hi"}]
+  }'
+```
+
+**Responses 客户端（流式）**
+
+```bash
+curl -sN http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer sk-你的网关密钥" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4o",
+    "input": "hi",
+    "stream": true
+  }'
+```
+
+**模型映射 JSON 示例（组或路由）**
+
+```json
+{
+  "gpt-4o": "gpt-4o-2024-11-20",
+  "claude-sonnet-4": "claude-sonnet-4-20250514",
+  "*": "gpt-4o-mini"
+}
+```
+
+先精确匹配，再 `"*"`；组映射与路由映射叠加时，先应用路由映射再应用组映射。
+
+### 运行时配置（`gateway` 段）
+
+可在 `config.yaml` 或系统设置中调整，**应用配置后热更新**（无需重启进程）。字段 ≤0 时回落内置默认：
+
+| 配置项 | 默认 | 含义 |
+|--------|------|------|
+| `tempPauseSeconds` | 30 | 新建组默认路由冷却（临时不可调度）秒数 |
+| `forwardTimeoutSeconds` | 600 | 单次上游转发 / 流式 drain 超时（秒） |
+| `modelsCacheTTLSeconds` | 60 | 公开 `GET /v1/models` 缓存 TTL |
+| `maxFailoverSwitches` | 8 | 新建组默认最大顺延切换次数 |
+| `routeBatchConcurrency` | 8（上限 64） | 批量探测 / ensure / 同步模型等运维并发 |
+| `usageErrorBodyBytes` | 32768 | 用量错误 body 落库上限（字节） |
+| `usageErrorMsgRunes` | 500 | 用量错误摘要字符上限 |
+| `usageErrorHeaderValueRunes` | 8192 | 单条错误响应头值截断 |
+| `usageErrorHeadersJSONBytes` | 65536 | 错误响应头 JSON 总上限 |
+
+注意：`upstream.timeoutSeconds` 主要影响**监控侧**访问上游站点（登录、同步等）；网关转发超时看 `gateway.forwardTimeoutSeconds`。两者不要混用。
+
+组级策略（`retry_count` / `failover_max` / `cooldown_seconds` / 首字超时等）在组上单独配置；未填时会参考上述网关默认。
+
+### 管理 API（需后台登录 Token）
+
+管理接口在 `/api/gateway/*`，与公开 `/v1/*` 鉴权体系不同（走管理后台 HMAC token）。
+
+```text
+GET/POST     /api/gateway/groups
+PUT          /api/gateway/groups/reorder
+GET/PUT/DELETE /api/gateway/groups/:id
+GET/POST     /api/gateway/groups/:id/keys
+GET/PUT      /api/gateway/groups/:id/routes
+POST         /api/gateway/groups/:id/routes/ensure-keys
+PUT          /api/gateway/groups/:id/routes/:route_id/key
+GET          /api/gateway/groups/:id/models/preview
+POST         /api/gateway/groups/:id/models/sync
+POST         /api/gateway/groups/:id/models/test
+PUT/DELETE   /api/gateway/keys/:id
+POST         /api/gateway/keys/:id/reveal
+POST         /api/gateway/routes/:id/clear-pause
+GET/POST     /api/gateway/providers
+GET          /api/gateway/providers/options
+PUT/DELETE   /api/gateway/providers/:id
+POST         /api/gateway/providers/:id/reveal
+GET          /api/gateway/usage
+GET          /api/gateway/usage/stats
+GET          /api/gateway/usage/models
+POST         /api/gateway/usage/cleanup
+GET/PUT      /api/gateway/prices
+GET          /api/gateway/prices/defaults
+DELETE       /api/gateway/prices/:id
+```
+
+### 后端结构（开发者）
+
+网关代码位于 `backend/gateway`：
+
+- `Service`：组装根与对外兼容委托
+- `AdminService`：分组 / 密钥 / 路由 / 直连渠道 / 模型同步
+- `Runtime`：鉴权、转发、流式、用量落库
+- `protocol`：Chat / Messages / Responses / Gemini 协议互转（含 SSE 状态机）
+- 运行时默认值：`backend/config` 的 `GatewayConfig` / `gateway.*`
+
+### 常见问题
+
+- **401 / invalid api key**：确认用的是网关密钥而非上游密钥；密钥与组均为启用。
+- **无路由 / 502**：组内是否有 enabled 路由；是否全部在临时暂停中（可「清除暂停」）。
+- **模型 404 / 上游 400**：检查映射后的上游模型名、路由 `upstream_protocol` 是否与真实上游一致。
+- **费用为 0 或不准**：内置价目是否覆盖该模型；可在「价格」页覆盖单价；账号计费倍率是否与源分组一致。
+- **流式中途断了又重试**：若已写出 SSE 则不会换路由；客户端断开与上游错误会分别记在用量里。
+- **确保密钥失败**：monitor 路由需要 ChannelAPI 可用、渠道登录有效；直连 Provider 不走 ensure。
+
+## 模型测试使用说明
+
+### 概念
+
+- **用例**：题目原文 + 判定器。`regex` 只匹配最终回答文本（不含推理内容），使用 Go RE2 语法，不支持环视，需要数字边界时写成 `(^|\D)21(\D|$)` 这类形式；`manual` 把结果记为 `pending_review`（待复核）。原文逐字节保存并记录 SHA-256，原文或判定配置变化时版本号 +1。
+- **内置用例 `candy.v1`**：取自 [codex-candy-eval](https://github.com/haowang02/codex-candy-eval) 的 `CODEX_PROMPT`（提交 `55905f38b5e20ef73eae6796f4eda7857fe26dbc`），原脚本的 `(?<!\d)21(?!\d)` 改写为等价的 `(^|\D)21(\D|$)`。与原脚本一致，在回答原文上匹配，因此「不是 21，而是 29」这类回答也会判为通过。内置用例只能启用 / 停用或克隆；启动时若发现数据库中的原文与代码不一致会按代码恢复，运行时校验不通过则拒绝运行。
+- **内置用例 `pelican.html.v1`**：提示词要求输出一个鹈鹕在日出时分骑自行车穿过城市的完整 HTML 动画。`html` 判定器只看最终回答（不含推理内容）：去掉首尾空白，整段被 Markdown 代码围栏包住时剥掉围栏并记一条提示（不算失败）；需要有 `<html` 或 `<!doctype html`、有 `</html>`，并有 `<svg`、`<style` 或 `style=` 之一。不满足记为未通过，满足记为待复核。
+- **内置用例 `dubias.fingerprint.v1`**：每次运行用 [dubias](https://github.com/Ikaleio/dubias) Go SDK 随机生成 3 个挑战（每个要求 292–332 个 1 到 355 之间的整数），经真实网关发送（使用计划的协议与推理强度），再用 SDK 的 `Analyze` 在参考库内排名，得到 Top-K 候选与置信度。计划可填「指纹期望模型族」（如 `claude-sonnet-4`、`gpt-5`，按模型 id 或模型族全等或「前缀 + 分隔符」匹配）和 Top-K（`0` 为只看 Top-1）：前 K 名不含期望记为未通过并发送 `model_eval_fingerprint_mismatch`；未填期望时只记录（状态 `info`，不计入通过率）。回答无法评分（数字不足、不像模型输出等）或参考数据缺失时记为错误，不会静默通过。**结果仅能在参考库内排名，不能作为证据。** tokenizer 探测只有 TypeScript 实现，本版本未包含。
+- **计划**：网关密钥（决定分组）、模型、用例、协议、推理强度、重复次数、并发（默认 2，最大 16）、单项超时（默认 300 秒）、可选 cron 与各项上限。不保存计划的「临时运行」不发送通知。
+- **序列**：计划 × 模型 × 用例 × 协议 × 强度。同一次运行中的多次重复合并判断：任一次未通过或出错即视为该序列失败。
+
+### HTML 预览与人工复核
+
+- 预览接口返回一个包装页：模型 HTML 先在服务端清洗（删除 `<script>`、`on*` 属性、`<meta http-equiv>`（含 refresh 跳转）、`<base>`、`<link>`、`<iframe>` / `<object>` / `<embed>`、`<a>` 的 `href` / `target`、表单提交目标，以及除页内锚点和图片 / 字体 `data:` 以外的资源地址），在 `<head>` 最前面注入 meta CSP，超过 256KB 截断并标注；然后只放进 `sandbox=""`（不含任何 `allow-*`）的 iframe `srcdoc`。响应头为 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; frame-ancestors 'self'` 与 `X-Content-Type-Options: nosniff`。前端用带登录 Token 的请求取回包装页，再放进同样 `sandbox=""` 的 iframe，模型输出不会在后台同源页面里渲染。内联 CSS 动画与 SVG 动画可以播放。
+- 待复核结果可在运行详情、结果详情或「待复核」标签页（可按计划 / 运行 / 模型 / 用例筛选）中复核：通过或不通过，可选 1–5 分与备注，记录复核人（登录主体）和时间。复核后结果变为通过 / 未通过并重算运行计数；如果该运行是这个序列最近一次运行，序列状态随之更新并按通知策略发送 `model_eval_failed` / `model_eval_recovered`。复核旧运行只改结果与运行计数。撤销复核恢复为待复核。
+- 概览显示待复核总数，格子中的通过率不计待复核与 `info` 结果。
+
+### 费用控制
+
+- 启动前按网关定价目录（含价格覆盖）预估费用：每个组合优先使用该组合最近一次结果的 token 用量；没有历史时，输入按提示词长度估算，输出按用例的最大输出 token 估算。
+- 预估超过单次上限，或今日已用加预估超过全局每日预算（默认 $10，`0` 为不限）时拒绝启动（HTTP 422，响应附带预估明细）。
+- 运行中累计实际费用，达到单次上限或当日剩余预算后，剩余项标记为 `skipped`，运行状态为 `budget_exceeded`。
+- 单次运行默认最多 50 个组合（全局设置，计划可单独设置，硬上限 500）。
+- 选择高强度推理（`high` / `xhigh` / `max` / `auto`）时页面会显示费用提醒。
+
+### 定时调度
+
+- 模型测试调度器独立于主调度器，每 30 秒扫描一次到期计划，用 `next_run_at` 条件 `UPDATE` 抢占，MySQL 多实例部署时只有一个实例执行。
+- cron 为 5 字段标准写法，配合 IANA 时区（留空为服务器时区），最小间隔 15 分钟。
+- 下一次执行时间总是从当前时间起算，停机期间错过的多次执行在重启后最多补跑 1 次；计划上一次运行尚未结束时本次跳过。
+- 取消其它实例上的运行时写入取消标记，执行实例在下一次心跳（每 15 秒）读取；心跳超过 2 分钟未更新的运行会被标记为失败。
+- 定时运行因单次上限被拒绝时计划自动停用；因每日预算被拒绝时不停用，通知每天最多一次。两种情况都会留下一条带原因的运行记录。
+- 设置了连续失败次数后，连续多次运行没有任何通过项时自动停用计划，重新启用会清零计数。
+
+### 通知
+
+在通知渠道中订阅「模型测试」事件分组。通知策略：
+
+- `on_change`（默认）：序列首次失败与恢复时通知，持续失败不重复发送。
+- `on_fail`：每次失败都通知，恢复时也通知。
+- `always`：同 `on_change`，并在每次运行结束时发送 `model_eval_run_completed` 汇总。
+- `never`：只记录序列状态，不发送。
+
+另外两个事件按序列状态去重，`never` 策略下不发送：
+
+- `model_eval_review_pending`：运行结束时有新的待复核项，每次运行最多一条汇总；同一序列已通知且仍有未复核项时不重复发送，该序列的待复核项全部处理后重新计算。
+- `model_eval_fingerprint_mismatch`：指纹排名不在期望模型族内。`on_change` / `always` 下只在由匹配变为不匹配（或首次不匹配）时发送，`on_fail` 下每次不匹配都发送；同一运行同一模型合并成一条。
+
+消息的 `ChannelID` 为 0，`ModelName` 为模型名，`Extra` 带 `run_id` / `plan_id`；同一次运行中同一模型的失败合并成一条消息。
+
+### 管理 API（需后台登录 Token）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/model-evals/options` | 推理强度、协议、判定器、通知策略，以及网关密钥和所属分组的模型清单 |
+| `GET` | `/api/model-evals/summary` | 模型 × 用例概览矩阵（`days`、`plan_id`、`gateway_key_id`、`effort`） |
+| `GET` / `PUT` | `/api/model-evals/settings` | 每日预算与单次组合数上限 |
+| `GET` / `POST` | `/api/model-evals/cases` | 用例列表 / 新建自定义用例 |
+| `GET` / `PUT` / `DELETE` | `/api/model-evals/cases/:id` | 查看 / 修改 / 删除自定义用例（被计划引用的不能删除） |
+| `PUT` | `/api/model-evals/cases/:id/enabled` | 启用 / 停用用例 |
+| `POST` | `/api/model-evals/cases/:id/clone` | 克隆用例（含内置用例） |
+| `GET` / `POST` | `/api/model-evals/plans` | 计划列表 / 新建计划 |
+| `GET` / `PUT` / `DELETE` | `/api/model-evals/plans/:id` | 查看 / 修改 / 删除计划 |
+| `PUT` | `/api/model-evals/plans/:id/enabled` | 启用 / 停用定时 |
+| `POST` | `/api/model-evals/plans/:id/run` | 立即运行计划（有运行未结束时返回 409） |
+| `GET` | `/api/model-evals/plans/:id/estimate` | 预估计划费用 |
+| `POST` | `/api/model-evals/estimate` | 预估临时规格的费用 |
+| `POST` | `/api/model-evals/runs` | 临时运行 |
+| `GET` | `/api/model-evals/runs` | 运行列表（`plan_id`、`status`、`page`、`page_size`） |
+| `GET` | `/api/model-evals/runs/:id` | 运行详情 |
+| `POST` | `/api/model-evals/runs/:id/cancel` | 取消运行，剩余项标记为 `skipped` |
+| `GET` | `/api/model-evals/runs/:id/results` | 结果列表（不含大文本字段） |
+| `GET` | `/api/model-evals/runs/:id/events` | SSE 进度：`data:` 帧包含 `type`（`progress` / `done`）、`run` 与新增 `results` |
+| `GET` | `/api/model-evals/results/:id` | 单条结果详情（含最终回答、推理内容与原始输出） |
+| `GET` | `/api/model-evals/results/:id/preview` | HTML 隔离预览包装页（`text/html`，带 CSP 与 `nosniff` 响应头） |
+| `POST` / `DELETE` | `/api/model-evals/results/:id/review` | 提交复核（`{passed, score?, note?}`）/ 撤销复核 |
+| `GET` | `/api/model-evals/reviews/pending` | 待复核列表（`plan_id`、`run_id`、`model`、`case_key`、`limit`、`offset`） |
+| `GET` | `/api/model-evals/fingerprint/data` | dubias 参考数据状态、来源与许可说明（不触发下载） |
+
+运行记录与结果按 `scheduler.retention.modelEvalRunsDays` 保留（默认 90 天，`0` 为不清理）。
+
+### dubias 指纹参考数据
+
+- 代码：`backend/modeleval/dubias/` 原样收录 dubias Go SDK（提交 `6140828b5d2831af20851305f1dbd5758d2b041a`，MIT 许可，Copyright (c) 2026 xqy2006，许可全文与来源说明见该目录的 `LICENSE`、`SOURCE.md`），挑战生成、数字解析与评分逻辑没有改写。
+- 数据：评分需要的参考库（`unified_bank.json` 与 `shared_detector.bin`，上游 `data/` 约 49MB）来自 dubias 项目。上游没有找到这些数据的单独许可说明，因此**不随程序或 Docker 镜像分发**。
+- 配置：
+
+```yaml
+modelEval:
+  dubias:
+    dataDir: ./data/dubias        # 放置 unified_bank.json 与 shared_detector.bin
+    autoDownload: false           # true：目录缺数据时首次使用按需下载
+    sources: []                   # 下载源，留空为 https://lm.ikale.io/data/ 与 jsDelivr 镜像
+    detectorSHA256: ""            # 可选：锁定 shared_detector.bin（解压后）的 SHA-256
+```
+
+- 按需下载读取 `bundle.json` 与 zstd 分片，按 `bundle.json` 记录的解压后 SHA-256 校验（配置了 `detectorSHA256` 时还要求一致），校验通过才原子写入数据目录。数据缺失、未开启下载或校验失败时，指纹用例记为错误并给出原因。
 
 ## API Key 管理说明
 
@@ -990,6 +1494,7 @@ data: {“event”:”progress”,”message”:”...”,”step”:1,”total�
 - 订阅用量检查：随余额同步执行，对启用订阅的 Sub2API 渠道自动采集用量并触发低余量/到期告警。
 - 验证码余额刷新：随调度自动刷新，也可手动刷新。
 - 历史清理：每天凌晨执行。
+- 模型测试计划：由独立调度器每 30 秒扫描（见「模型测试使用说明」）。
 
 默认保留策略：
 
@@ -997,6 +1502,7 @@ data: {“event”:”progress”,”message”:”...”,”step”:1,”total�
 - 余额快照保留 90 天。
 - 通知日志保留 90 天。
 - 上游公告按”公告保留天数”清理，0 表示不清理。
+- 模型测试运行记录与结果保留 90 天（`modelEvalRunsDays`），未结束的运行不清理。
 - 倍率变化日志默认不清理。
 
 这些配置可以在系统设置页调整，也可以通过配置文件和环境变量管理。点击”应用配置”后，`app`、`auth`、`scheduler`、`notifications`、`retention`、`proxy`、`upstream` 会立即生效，调度器会按新配置重启。

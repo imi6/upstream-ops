@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -12,6 +13,14 @@ import (
 	"github.com/bejix/upstream-ops/backend/storage"
 	"gorm.io/gorm"
 )
+
+type fakeGatewayResort struct {
+	called int
+}
+
+func (f *fakeGatewayResort) ResortRoutesOnRateScan(_ context.Context) {
+	f.called++
+}
 
 func openTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -63,6 +72,7 @@ func TestRunRetentionDeletesAnnouncements(t *testing.T) {
 		announcements,
 		nil,
 		nil,
+		nil,
 		config.ProxyConfig{},
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 	)
@@ -78,3 +88,25 @@ func TestRunRetentionDeletesAnnouncements(t *testing.T) {
 	}
 }
 
+func TestRunRatesTriggersGatewayResort(t *testing.T) {
+	gatewayResort := &fakeGatewayResort{}
+	s := New(
+		config.SchedulerConfig{},
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		gatewayResort,
+		config.ProxyConfig{},
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+	)
+
+	s.runRates()
+
+	if gatewayResort.called != 1 {
+		t.Fatalf("gateway resort calls = %d, want 1", gatewayResort.called)
+	}
+}
